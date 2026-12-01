@@ -27,6 +27,15 @@ let TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
 
 const silentLogger = pino({ level: "silent" });
 
+// Helper HTTP con timeout estricto (evita conexiones TCP colgadas que congelan Telegram/Gemini o consumen RAM en Render)
+async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+  const opts = { ...options };
+  if (!opts.signal && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    opts.signal = AbortSignal.timeout(timeoutMs);
+  }
+  return await fetch(url, opts);
+}
+
 // --- CONEXIÓN PERMANENTE CON MONGODB ATLAS ---
 let MongoClient = null;
 try {
@@ -41,28 +50,53 @@ let mongoClient = null;
 let mongoDb = null;
 let isMongoConnected = false;
 
+async function ensureMongoTtlIndexes() {
+  if (!isMongoConnected || !mongoDb) return;
+  try {
+    // Auto-limpieza en MongoDB Atlas para no llenar jamás los 512 MB gratuitos ni el ancho de banda
+    await mongoDb.collection("chat_logs").createIndex({ createdAt: 1 }, { expireAfterSeconds: 7 * 24 * 60 * 60 }).catch(() => {});
+    await mongoDb.collection("sent_messages_cache").createIndex({ createdAt: 1 }, { expireAfterSeconds: 24 * 60 * 60 }).catch(() => {});
+  } catch (_) {}
+}
+
 async function initMongo() {
   if (!MongoClient || !MONGODB_URI) return;
   try {
+    if (mongoClient) {
+      try {
+        await mongoClient.close();
+      } catch (_) {}
+      mongoClient = null;
+    }
     mongoClient = new MongoClient(MONGODB_URI, {
       serverSelectionTimeoutMS: 8000,
       connectTimeoutMS: 12000,
+      maxPoolSize: 5,
     });
     await mongoClient.connect();
     mongoDb = mongoClient.db("lila");
     isMongoConnected = true;
-    console.log("[LILA] 🍃 Conectado exitosamente a MongoDB Atlas (Base de datos: lila)");
+    await ensureMongoTtlIndexes();
+    console.log("[LILA] 🍃 Conectado exitosamente a MongoDB Atlas (Base de datos: lila, TTL activo)");
   } catch (err) {
     console.error("[LILA] ⚠️ Error conectando a MongoDB Atlas:", err.message);
     isMongoConnected = false;
   }
 }
 
-// Estado de WhatsApp en memoria
+// Estado y telemetría de WhatsApp en memoria
 let sock = null;
 let latestQrDataUrl = null;
 let connectionStatus = "initializing"; // initializing | qr_ready | connected | disconnected
 let connectedNumber = null;
+let lastDisconnectCode = null;
+let lastDisconnectAt = null;
+let lastConnectedAt = null;
+let lastTelegramDisconnectAlertAt = 0;
+let cachedBaileysVersion = [2, 3000, 1027934701];
+let isStartingWhatsApp = false;
+let reconnectAttempts = 0;
+const serverStartedAt = Date.now();
 
 // --- PERSISTENCIA EN DISCO (cloud_state.json + schedules.json) + MONGODB ---
 const STATE_FILE = path.join(__dirname, "cloud_state.json");
@@ -260,24 +294,53 @@ async function loadStateFromMongo() {
   }
 }
 
-async function saveCloudState() {
+// Escritura diferencial con debounce (agrupa ráfagas y ahorra >90% de I/O y ancho de banda hacia MongoDB Atlas)
+let saveStateTimer = null;
+let lastSavedCloudStateJson = "";
+
+async function flushCloudStateNow() {
+  if (saveStateTimer) {
+    clearTimeout(saveStateTimer);
+    saveStateTimer = null;
+  }
+  let serialized = "";
   try {
-    fs.writeFileSync(STATE_FILE, JSON.stringify(cloudState, null, 2), "utf-8");
+    serialized = JSON.stringify(cloudState);
+  } catch (_) {
+    return;
+  }
+  if (serialized === lastSavedCloudStateJson) return;
+  lastSavedCloudStateJson = serialized;
+
+  try {
+    await fs.promises.writeFile(STATE_FILE, JSON.stringify(cloudState, null, 2), "utf-8");
   } catch (e) {
     console.error("Error guardando cloud_state.json:", e.message);
   }
   if (isMongoConnected && mongoDb) {
     try {
       const col = mongoDb.collection("cloud_state");
+      const { _id, ...stateWithoutId } = cloudState;
       await col.updateOne(
         { _id: "main_state" },
-        { $set: { ...cloudState, updatedAt: new Date().toISOString() } },
+        { $set: { ...stateWithoutId, updatedAt: new Date().toISOString() } },
         { upsert: true }
       );
     } catch (e) {
       console.error("Error guardando en MongoDB cloud_state:", e.message);
     }
   }
+}
+
+function saveCloudState(immediate = false) {
+  if (immediate) {
+    return flushCloudStateNow();
+  }
+  if (saveStateTimer) clearTimeout(saveStateTimer);
+  saveStateTimer = setTimeout(() => {
+    flushCloudStateNow().catch(() => {});
+  }, 2500);
+  return Promise.resolve();
 }
 
 let schedules = [];
@@ -289,22 +352,48 @@ try {
   schedules = [];
 }
 
-async function saveSchedules() {
+let saveSchedulesTimer = null;
+async function flushSchedulesNow() {
+  if (saveSchedulesTimer) {
+    clearTimeout(saveSchedulesTimer);
+    saveSchedulesTimer = null;
+  }
   try {
-    fs.writeFileSync(SCHEDULES_FILE, JSON.stringify(schedules, null, 2), "utf-8");
+    await fs.promises.writeFile(SCHEDULES_FILE, JSON.stringify(schedules, null, 2), "utf-8");
   } catch (e) {
     console.error("Error guardando schedules:", e.message);
   }
   if (isMongoConnected && mongoDb) {
     try {
       const col = mongoDb.collection("schedules");
-      for (const item of schedules) {
-        await col.updateOne({ id: item.id }, { $set: item }, { upsert: true });
+      const ops = schedules.map((item) => {
+        const { _id, ...cleanItem } = item;
+        return {
+          updateOne: {
+            filter: { id: cleanItem.id },
+            update: { $set: cleanItem },
+            upsert: true,
+          },
+        };
+      });
+      if (ops.length > 0) {
+        await col.bulkWrite(ops, { ordered: false });
       }
     } catch (e) {
       console.error("Error guardando en MongoDB schedules:", e.message);
     }
   }
+}
+
+function saveSchedules(immediate = false) {
+  if (immediate) {
+    return flushSchedulesNow();
+  }
+  if (saveSchedulesTimer) clearTimeout(saveSchedulesTimer);
+  saveSchedulesTimer = setTimeout(() => {
+    flushSchedulesNow().catch(() => {});
+  }, 1500);
+  return Promise.resolve();
 }
 
 // --- PERSISTENCIA DIFERENCIAL ULTRA-LIVIANA DE WHATSAPP EN MONGODB (AHORRA 99.8% DE ANCHO DE BANDA) ---
@@ -572,13 +661,13 @@ function rememberMessage(msgObj, persistToMongo = false) {
     sentMessagesCache.delete(firstKey);
   }
 
-  // Persistir en MongoDB únicamente los mensajes originados por LILA para reintentos Signal tras reinicios
+  // Persistir en MongoDB únicamente los mensajes originados por LILA para reintentos Signal tras reinicios (con TTL automático de 24h)
   if (persistToMongo && isMongoConnected && mongoDb && msgObj?.key?.fromMe) {
     mongoDb
       .collection("sent_messages_cache")
       .updateOne(
         { msgId: id },
-        { $set: { msgId: id, remoteJid, messageContent, updatedAt: new Date().toISOString() } },
+        { $set: { msgId: id, remoteJid, messageContent, updatedAt: new Date().toISOString(), createdAt: new Date() } },
         { upsert: true }
       )
       .catch(() => {});
@@ -671,7 +760,7 @@ async function safeSendMessage(jid, content, options = {}) {
     if (sent.key?.id) markLilaOwnMessageId(sent.key.id);
     rememberMessage(sent, true);
   }
-  scheduleSyncAuthToMongo(250);
+  scheduleSyncAuthToMongo(2000);
   return sent;
 }
 
@@ -1935,28 +2024,174 @@ const CLOUD_TOOLS_DECLARATIONS = [
   {
     name: "diagnose_and_repair_system",
     description:
-      "Ejecuta un autodiagnóstico profundo en vivo de MongoDB Atlas, llaves de cifrado Signal de WhatsApp, rutinas y correos. Si applyFix es true, aplica automáticamente las reparaciones detectadas.",
+      "Ejecuta un autodiagnóstico profundo en vivo de WhatsApp (incluyendo reconexión automática si está 'disconnected'), MongoDB Atlas, memoria RAM de Render, llaves Signal, Modo No Molestar, rutinas y correos. Si applyFix es true, LILA se auto-repara en caliente (reconecta WhatsApp y MongoDB, limpia caché y repara contactos).",
     parameters: {
       type: "OBJECT",
       properties: {
         applyFix: {
           type: "BOOLEAN",
-          description: "false si solo se solicita diagnosticar y proponer mejoras; true si el Señor Carlos confirmó aplicar la reparación.",
+          description: "true para auto-reparar de inmediato (reconectar WhatsApp si está caído, reconectar MongoDB, limpiar cachés y corregir contactos); false si solo pide ver el diagnóstico sin reparar.",
         },
       },
     },
   },
 ];
 
+function getMemoryAndUptimeSummary() {
+  const mem = process.memoryUsage();
+  const rssMb = Math.round(mem.rss / (1024 * 1024));
+  const heapMb = Math.round(mem.heapUsed / (1024 * 1024));
+  const uptimeMins = Math.floor((Date.now() - serverStartedAt) / 60000);
+  const hours = Math.floor(uptimeMins / 60);
+  const mins = uptimeMins % 60;
+  return { rssMb, heapMb, uptimeStr: hours > 0 ? `${hours}h ${mins}m` : `${mins}m` };
+}
+
+function purgeStaleRamCaches() {
+  const now = Date.now();
+  let purged = 0;
+  for (const [k, ts] of busyAutoRepliedAt.entries()) {
+    if (now - ts > 3 * 60 * 60 * 1000) {
+      busyAutoRepliedAt.delete(k);
+      purged++;
+    }
+  }
+  for (const [k, ts] of busyUrgentRepliedAt.entries()) {
+    if (now - ts > 2 * 60 * 60 * 1000) {
+      busyUrgentRepliedAt.delete(k);
+      purged++;
+    }
+  }
+  for (const [k, ts] of lastOwnerManualMessageByJid.entries()) {
+    if (now - ts > 60 * 60 * 1000) {
+      lastOwnerManualMessageByJid.delete(k);
+      purged++;
+    }
+  }
+  for (const [k, rec] of guestRateLimitMap.entries()) {
+    if (now - (rec?.windowStart || 0) > 2 * 60 * 60 * 1000) {
+      guestRateLimitMap.delete(k);
+      purged++;
+    }
+  }
+  for (const [k, del] of activeDelegatedChats.entries()) {
+    if (del?.expiresAt && now > del.expiresAt) {
+      activeDelegatedChats.delete(k);
+      purged++;
+    }
+  }
+  // Limitar conversaciones en chatHistoryByJid a máximo 18 chats activos para mantener baja la RAM en Render
+  if (chatHistoryByJid.size > 18) {
+    const keys = [...chatHistoryByJid.keys()];
+    for (const oldKey of keys.slice(0, keys.length - 18)) {
+      chatHistoryByJid.delete(oldKey);
+      purged++;
+    }
+  }
+  return purged;
+}
+
+async function autoHealWhatsApp(origin = "manual", waitForOpenMs = 10000) {
+  if (connectionStatus === "connected" && sock) {
+    return { ok: true, status: "connected", detail: "WhatsApp ya estaba conectado y operativo." };
+  }
+  if (connectionStatus === "qr_ready") {
+    return {
+      ok: false,
+      status: "qr_ready",
+      detail: "WhatsApp cerró la sesión desde el teléfono y requiere escanear un nuevo código QR en /qr.",
+    };
+  }
+
+  console.log(`[LILA AutoHeal] 🛠️ Iniciando auto-reparación de WhatsApp (origen: ${origin}, estado: ${connectionStatus}, último código: ${lastDisconnectCode})`);
+
+  // 1. Verificar que creds.json exista en disco; si falta, restaurarlo desde MongoDB Atlas
+  const credsPath = path.join(AUTH_FOLDER, "creds.json");
+  if (!fs.existsSync(credsPath) && isMongoConnected && mongoDb) {
+    await restoreAuthFromMongo().catch(() => {});
+  }
+
+  // 2. Forzar reinicio limpio del socket de WhatsApp
+  reconnectAttempts = 0;
+  isStartingWhatsApp = false;
+  try {
+    await startWhatsApp();
+  } catch (err) {
+    console.error("[LILA AutoHeal] Error en intento de reconexión:", err.message);
+    scheduleWhatsAppReconnect(8000, "autoheal_retry");
+  }
+
+  // 3. Esperar brevemente para confirmar en vivo si el socket alcanzó 'connected'
+  const deadline = Date.now() + waitForOpenMs;
+  while (Date.now() < deadline) {
+    if (connectionStatus === "connected") {
+      return {
+        ok: true,
+        status: "connected",
+        detail: `WhatsApp reconectado exitosamente en caliente (+${connectedNumber || OWNER_PHONE}).`,
+      };
+    }
+    if (connectionStatus === "qr_ready") {
+      return {
+        ok: false,
+        status: "qr_ready",
+        detail: "Se requiere vincular nuevamente el teléfono escaneando el código QR en /qr.",
+      };
+    }
+    await sleep(600);
+  }
+
+  return {
+    ok: false,
+    status: connectionStatus,
+    detail: `Reconexión de WhatsApp lanzada en segundo plano (estado actual: ${connectionStatus}, último código: ${lastDisconnectCode || "ninguno"}). El vigilante automático seguirá reintentando cada 60s.`,
+  };
+}
+
 async function runSelfDiagnosticAndRepair(applyFix = false) {
   const issues = [];
   const fixesApplied = [];
 
+  // 0.1 Revisar salud de MongoDB Atlas
+  if (!isMongoConnected && MongoClient && MONGODB_URI) {
+    issues.push("MongoDB Atlas figuraba desconectado.");
+    if (applyFix) {
+      await initMongo();
+      if (isMongoConnected) {
+        await loadStateFromMongo().catch(() => {});
+        fixesApplied.push("Conexión con MongoDB Atlas restablecida en caliente ✅.");
+      } else {
+        fixesApplied.push("Se intentó reconectar MongoDB Atlas pero el clúster aún no responde; se reintentará automáticamente.");
+      }
+    }
+  }
+
+  // 0.2 Revisar salud de WhatsApp (solo cuando ya arrancó el servidor; durante el arranque inicial aún es 'initializing')
+  if (connectionStatus !== "connected" && (connectionStatus !== "initializing" || Date.now() - serverStartedAt > 25000)) {
+    issues.push(
+      `WhatsApp se encuentra en estado '${connectionStatus}'${lastDisconnectCode ? ` (último código de cierre: ${lastDisconnectCode})` : ""}.`
+    );
+    if (applyFix) {
+      const healRes = await autoHealWhatsApp("diagnose_and_repair", 10000);
+      fixesApplied.push(healRes.detail);
+    }
+  }
+
+  // 0.3 Limpieza preventiva de cachés en RAM si el consumo supera 220 MB o se solicitó reparación
+  const memBefore = getMemoryAndUptimeSummary();
+  if (memBefore.rssMb > 220 || applyFix) {
+    const purged = purgeStaleRamCaches();
+    if (purged > 0 && applyFix) {
+      fixesApplied.push(`Liberadas ${purged} entradas antiguas de caché en RAM (uso actual: ${getMemoryAndUptimeSummary().rssMb} MB / 512 MB).`);
+    }
+  }
+
   // 1. Revisar sesiones Signal y canal LID de Mamá
   if (
-    cloudState.learnedContacts["paula"] !== MOM_LID_JID ||
-    cloudState.learnedContacts["pechy"] !== MOM_LID_JID ||
-    cloudState.learnedContacts["mamá"] !== MOM_LID_JID
+    MOM_LID_JID &&
+    (cloudState.learnedContacts["paula"] !== MOM_LID_JID ||
+      cloudState.learnedContacts["pechy"] !== MOM_LID_JID ||
+      cloudState.learnedContacts["mamá"] !== MOM_LID_JID)
   ) {
     issues.push(
       `El contacto de Mamá (Paula/Pechy) apuntaba al formato antiguo (@s.whatsapp.net) en vez de su canal cifrado activo LID (${MOM_LID_JID}).`
@@ -1966,7 +2201,7 @@ async function runSelfDiagnosticAndRepair(applyFix = false) {
       cloudState.learnedContacts["pechy"] = MOM_LID_JID;
       cloudState.learnedContacts["mamá"] = MOM_LID_JID;
       cloudState.learnedContacts["mama"] = MOM_LID_JID;
-      await saveCloudState();
+      await saveCloudState(true);
       fixesApplied.push(`Canal de Mamá migrado a su sesión Signal LID verificada (${MOM_LID_JID}).`);
     }
   }
@@ -2003,12 +2238,12 @@ async function runSelfDiagnosticAndRepair(applyFix = false) {
     }
   }
   if (applyFix && repairedContactsCount > 0) {
-    await saveCloudState();
+    await saveCloudState(true);
     fixesApplied.push(`Saneados e indexados sin emojis ${repairedContactsCount} canales de contactos (@lid / @g.us).`);
   }
   for (const s of schedules) {
     if (!s.active) continue;
-    if (String(s.target).includes(MOM_PHONE_DIGITS) && s.target !== MOM_LID_JID) {
+    if (MOM_PHONE_DIGITS && String(s.target).includes(MOM_PHONE_DIGITS) && s.target !== MOM_LID_JID) {
       issues.push(`La rutina '${s.contactName}' (${s.time}) usaba el identificador antiguo '${s.target}' en vez de '${MOM_LID_JID}'.`);
       if (applyFix) {
         s.target = MOM_LID_JID;
@@ -2023,12 +2258,12 @@ async function runSelfDiagnosticAndRepair(applyFix = false) {
     }
   }
   if (applyFix && fixesApplied.length > 0) {
-    await saveSchedules();
+    await saveSchedules(true);
   }
 
   // 3. Revisar archivos de sesión Signal estancados en disco/MongoDB
   try {
-    if (fs.existsSync(AUTH_FOLDER)) {
+    if (fs.existsSync(AUTH_FOLDER) && MOM_PHONE_DIGITS) {
       const staleFiles = fs.readdirSync(AUTH_FOLDER).filter((f) => f.startsWith(`session-${MOM_PHONE_DIGITS}.`));
       if (staleFiles.length > 0) {
         issues.push(
@@ -2040,7 +2275,7 @@ async function runSelfDiagnosticAndRepair(applyFix = false) {
               fs.unlinkSync(path.join(AUTH_FOLDER, sf));
             } catch (_) {}
           }
-          if (isMongoConnected && mongoDb && MOM_PHONE_DIGITS) {
+          if (isMongoConnected && mongoDb) {
             await mongoDb.collection("whatsapp_auth").deleteMany({
               fileName: { $regex: new RegExp(`^session-${MOM_PHONE_DIGITS}\\.`) },
             });
@@ -2051,27 +2286,34 @@ async function runSelfDiagnosticAndRepair(applyFix = false) {
     }
   } catch (_) {}
 
+  const memNow = getMemoryAndUptimeSummary();
+  const busySummary = cloudState.busyMode?.active
+    ? `ACTIVO (${cloudState.busyMode.reason || "ocupado"}, ${cloudState.busyMode.handledCount || 0} chat(s) privado(s) atendido(s))`
+    : "Inactivo";
+
   const statusHeader =
     `📊 *Autodiagnóstico de LILA Cloud:*\n` +
     `- MongoDB Atlas: ${isMongoConnected ? "Conectado ✅" : "Desconectado ⚠️"}\n` +
-    `- WhatsApp Signal: ${connectionStatus} (+${connectedNumber})\n` +
+    `- WhatsApp Signal: ${connectionStatus}${connectedNumber ? ` (+${connectedNumber})` : ""}${lastDisconnectCode && connectionStatus !== "connected" ? ` [código ${lastDisconnectCode}]` : ""}\n` +
+    `- Modo No Molestar: ${busySummary}\n` +
+    `- Memoria Render: ${memNow.rssMb} MB / 512 MB (Activo hace ${memNow.uptimeStr})\n` +
     `- Gmail OAuth: Personal (${cloudState.gmailOAuth?.Personal ? "✅" : "⚠️"}) | Uniguajira (${cloudState.gmailOAuth?.Uniguajira ? "✅" : "⚠️"})\n` +
     `- Rutinas activas: ${schedules.filter((s) => s.active).length}`;
 
   if (issues.length === 0) {
-    return `${statusHeader}\n\nTodo el sistema de cifrado Signal (canal LID), base de datos MongoDB y rutinas se encuentra en perfecto estado sin anomalías.`;
+    return `${statusHeader}\n\nTodo el sistema de WhatsApp, MongoDB, memoria y contactos se encuentra en perfecto estado sin anomalías.`;
   }
 
   if (!applyFix) {
     return (
       `${statusHeader}\n\n⚠️ *Problemas detectados (${issues.length}):*\n` +
       issues.map((i, idx) => `${idx + 1}. ${i}`).join("\n") +
-      `\n\n💡 *Mejora lista:* Puedo corregir estos puntos en caliente ahora mismo. ¿Me confirma para aplicarlo de una vez, Señor Carlos?`
+      `\n\n💡 *Auto-reparación lista:* Puedo reconectar y corregir estos puntos en caliente ahora mismo. ¿Me confirma para aplicarlo de una vez, Señor Carlos?`
     );
   }
 
   return (
-    `${statusHeader}\n\n✅ *Reparación automática completada (${fixesApplied.length} acciones):*\n` +
+    `${statusHeader}\n\n✅ *Auto-reparación ejecutada (${fixesApplied.length} acciones):*\n` +
     fixesApplied.map((f, idx) => `${idx + 1}. ${f}`).join("\n")
   );
 }
@@ -2505,6 +2747,9 @@ async function executeCloudToolCall(name, args) {
         reason,
         activatedAt: isActive ? Date.now() : null,
         untilTimestamp: isActive && durationMins > 0 ? Date.now() + durationMins * 60 * 1000 : null,
+        handledCount: isActive ? 0 : cloudState.busyMode?.handledCount || 0,
+        lastHandledFrom: isActive ? null : cloudState.busyMode?.lastHandledFrom || null,
+        lastHandledAt: isActive ? null : cloudState.busyMode?.lastHandledAt || null,
       };
       // Limpiar enfriamientos y pausas manuales previas al momento de activar el Modo No Molestar
       busyAutoRepliedAt.clear();
@@ -2514,12 +2759,12 @@ async function executeCloudToolCall(name, args) {
         if (t?.timer) clearTimeout(t.timer);
       }
       busyPendingTimers.clear();
-      saveCloudState();
+      saveCloudState(true);
       if (!isActive) {
         return "Modo No Molestar / Ocupado desactivado, Señor Carlos. Ya no responderé automáticamente en sus chats privados y la voz de su portátil vuelve a estar activa.";
       }
       const durText = durationMins > 0 ? ` durante ${durationMins} minutos` : "";
-      return `Modo No Molestar / Ocupado activado (${reason}${durText}). Atenderé únicamente sus chats privados (espera de 35s, prioridad Familia VIP, pausa automática si usted chatea después de este momento, silencio en el portátil y cero spam en grupos).`;
+      return `Modo No Molestar / Ocupado activado (${reason}${durText}). Atenderé únicamente sus chats privados (espera de 20s para agrupar mensajes, prioridad Familia VIP, pausa automática de 10 min si usted chatea después de este momento, silencio en el portátil y cero spam en grupos).`;
     }
     case "get_daily_briefing": {
       return await generateMorningBriefing();
@@ -2579,11 +2824,15 @@ async function callGeminiWithFallback(
           payload.tools = [{ functionDeclarations: CLOUD_TOOLS_DECLARATIONS }];
         }
 
-        const res = await fetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
+        const res = await fetchWithTimeout(
+          url,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          },
+          25000
+        );
 
         if (!res.ok) {
           const errBody = await res.text();
@@ -3087,7 +3336,9 @@ async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, on
     .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(", ") : v}`)
     .join(" | ");
   const busyStatusStr = cloudState.busyMode?.active
-    ? `ACTIVO (Motivo: "${cloudState.busyMode.reason}")`
+    ? `ACTIVO (Motivo: "${cloudState.busyMode.reason}", chats privados atendidos: ${cloudState.busyMode.handledCount || 0}${
+        cloudState.busyMode.lastHandledFrom ? `, último: ${cloudState.busyMode.lastHandledFrom}` : ""
+      })`
     : "INACTIVO";
 
   const systemPrompt =
@@ -3095,7 +3346,7 @@ async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, on
     "=== REGLAS DE IDENTIDAD Y ACCIÓN INQUEBRANTABLES ===\n" +
     "1. Tu único nombre es LILA. NUNCA digas 'LILA 2.0', NUNCA menciones a 'J.A.R.V.I.S.' y NUNCA digas que fuiste creada por Google. Tu creador es el Señor Carlos.\n" +
     "2. Dirígete siempre al usuario como 'Señor' o 'Señor Carlos', manteniendo siempre ortografía impecable en español (tildes y signos ¿? ¡! completos).\n" +
-    "3. CONSCIENCIA HÍBRIDA (NUBE Y ESCRITORIO): Sabes que existes en dos nodos coordinados: LILA Cloud (este nodo en la nube 24/7 en WhatsApp y Telegram) y LILA Desk (el nodo en el portátil del Señor Carlos). Ambos comparten la misma agenda y contactos en tiempo real.\n" +
+    "3. CONSCIENCIA HÍBRIDA Y PODER DE AUTO-REPARACIÓN: Sabes que existes en dos nodos coordinados: LILA Cloud (24/7 en WhatsApp y Telegram) y LILA Desk (portátil Windows). Tienes el PODER REAL de auto-diagnosticarte y auto-repararte en caliente invocando `diagnose_and_repair_system` (con `applyFix: true` cuando el Señor Carlos pida reparar, reconectar WhatsApp, revisar por qué no responde WhatsApp o liberar memoria). Si WhatsApp aparece desconectado y te escriben por Telegram pidiendo arreglarlo, invoca INMEDIATAMENTE `diagnose_and_repair_system({ applyFix: true })` — jamás digas que no puedes repararlo sin intentarlo primero.\n" +
     "4. TAREAS, AGENDA Y FINANZAS: Si el Señor Carlos pide que le recuerdes algo hoy o a cierta hora (ej. 'recuérdame ir al gym a las 3 pm'), invoca SIEMPRE `schedule_whatsapp_message` con `target: 'lila_group'`, `time` en formato 24h ('15:00') y `recurring: false`. Si dice que tiene una entrega o examen para cierto día, agenda con `add_agenda_event`. Si dice que ya entregó/terminó una tarea, que se canceló o cambió de fecha, invoca `update_or_complete_agenda_task`. Si pide anotar un gasto, pago, transferencia o ingreso, invoca `record_finance_transaction`.\n" +
     `5. CORREOS GMAIL PROPIOS DEL SEÑOR CARLOS: Su correo Personal es '${ownerPersonalEmail}' y su correo Institucional/Uniguajira es '${ownerUniEmail}'. Si pide enviar un correo 'a mi institucional' o 'a mi cuenta de la universidad', el destinatario 'to' es SIEMPRE '${ownerUniEmail}' (jamás uses correos de terceros como comunicaciones@uniguajira.edu.co). Si pide enviar 'a mi correo personal', el destinatario 'to' es '${ownerPersonalEmail}'.\n` +
     "6. ÓRDENES MÚLTIPLES Y GRUPOS DE WHATSAPP: Si el Señor Carlos pide dos o más cosas en un mismo mensaje, invoca TODAS las herramientas necesarias. Si te pide escribir o presentarte en OTRO grupo o contacto de WhatsApp (ej. 'escríbele en el grupo Cuarto gamer' o 'mándale un mensaje a mi mamá'), invoca `send_whatsapp_message` con el nombre en `target`.\n" +
@@ -3136,11 +3387,15 @@ async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, on
         ...history.map((h) => ({ role: h.role, content: h.text })),
         { role: "user", content: userPrompt },
       ];
-      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${GROQ_API_KEY}` },
-        body: JSON.stringify({ model: "llama-3.3-70b-versatile", messages: groqMessages, max_tokens: 450 }),
-      });
+      const res = await fetchWithTimeout(
+        "https://api.groq.com/openai/v1/chat/completions",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${GROQ_API_KEY}` },
+          body: JSON.stringify({ model: "llama-3.3-70b-versatile", messages: groqMessages, max_tokens: 450 }),
+        },
+        20000
+      );
       if (res.ok) {
         const data = await res.json();
         const text = data?.choices?.[0]?.message?.content?.trim();
@@ -3304,19 +3559,21 @@ async function handleBusyModeAndDelegatedIncoming({ remoteJid, pushName, cleanTe
     return;
   }
 
-  // Propuesta 3: Pausa automática si el Señor Carlos ha escrito manualmente en este chat en los últimos 20 minutos
+  // Propuesta 3: Pausa automática de 10 minutos si el Señor Carlos ha escrito manualmente en este chat DESPUÉS de activar Modo No Molestar
   const lastManual = lastOwnerManualMessageByJid.get(remoteJid) || 0;
-  if (Date.now() - lastManual < 20 * 60 * 1000) {
+  if (Date.now() - lastManual < 10 * 60 * 1000) {
+    console.log(`[LILA BusyMode] ⏸️ En pausa manual (10 min) para ${remoteJid}`);
     return;
   }
 
-  // Propuesta 1: Espera prudente de 35 segundos agrupando ráfagas de mensajes
+  // Propuesta 1: Espera inteligente de 20 segundos agrupando ráfagas de mensajes (más ágil y confiable)
   let pending = busyPendingTimers.get(remoteJid);
   if (pending) {
     pending.texts.push(cleanText);
     return;
   }
 
+  console.log(`[LILA BusyMode] ⏳ Temporizador de 20s iniciado para ${pushName} (${remoteJid})`);
   pending = {
     texts: [cleanText],
     pushName,
@@ -3325,7 +3582,7 @@ async function handleBusyModeAndDelegatedIncoming({ remoteJid, pushName, cleanTe
       try {
         if (!cloudState.busyMode?.active) return;
         const manualNow = lastOwnerManualMessageByJid.get(remoteJid) || 0;
-        if (Date.now() - manualNow < 20 * 60 * 1000) return;
+        if (Date.now() - manualNow < 10 * 60 * 1000) return;
 
         const combinedText = pending.texts.join(" / ");
         const isVipFamily = isFamilyVipJid(remoteJid, pushName);
@@ -3351,11 +3608,15 @@ async function handleBusyModeAndDelegatedIncoming({ remoteJid, pushName, cleanTe
           ? "se encuentra ocupado y no puede contestar"
           : `se encuentra ${rawReason} y no puede contestar`;
 
+        const recordBusyStat = () => {
+          cloudState.busyMode.handledCount = (cloudState.busyMode.handledCount || 0) + 1;
+          cloudState.busyMode.lastHandledFrom = reportName;
+          cloudState.busyMode.lastHandledAt = new Date().toISOString();
+          saveCloudState();
+        };
+
         // FASE 2: Confirmación de URGENCIA (Opción 3 con IA Contextual + Respaldo Opción 1B, se envía 1 sola vez sin repetir la presentación)
         if (isUrgent && Date.now() - lastUrgent >= urgentCooldownMs) {
-          busyUrgentRepliedAt.set(remoteJid, Date.now());
-          busyAutoRepliedAt.set(remoteJid, Date.now());
-
           const fallbackUrgentReply =
             `🚨 Entendido${greetingName ? `, ${greetingName}` : ""}. Acabo de enviarle una *alerta prioritaria* a Carlos avisándole que es urgente que se comunique contigo. ` +
             `Si quieres dejarle algún detalle adicional, escríbelo aquí y se lo paso de inmediato.`;
@@ -3380,7 +3641,11 @@ async function handleBusyModeAndDelegatedIncoming({ remoteJid, pushName, cleanTe
             }
           } catch (_) {}
 
+          // Marcar cooldown SOLO DESPUÉS de confirmar que el mensaje se envió (nunca quemar cooldown si falló la red)
           await safeSendMessage(remoteJid, { text: `🤖 *LILA:* ${urgentReplyBody}` });
+          busyUrgentRepliedAt.set(remoteJid, Date.now());
+          busyAutoRepliedAt.set(remoteJid, Date.now());
+          recordBusyStat();
 
           const urgentAlertHeader = isVipFamily
             ? `🚨 *URGENCIA DE FAMILIA VIP (${reportName}):*`
@@ -3393,11 +3658,14 @@ async function handleBusyModeAndDelegatedIncoming({ remoteJid, pushName, cleanTe
 
         // FASE 1: Primer mensaje normal (Opción 1A — Cálida para Familia VIP / Ejecutiva para Otros, 1 sola vez)
         if (!isUrgent && Date.now() - lastInitial >= cooldownMs) {
-          busyAutoRepliedAt.set(remoteJid, Date.now());
           const replyText = isVipFamily
             ? `🤖 *LILA:* ${helloPart} En este momento Carlos ${vipStatusPhrase}. Ya le dejé tu mensaje con prioridad para que te responda apenas se desocupe. Si es algo urgente, dime por aquí y le envío una alerta inmediata.`
             : `🤖 *LILA:* ${helloPart} Soy LILA, asistente de Carlos. En este momento él ${generalStatusPhrase}. Ya tomé nota de tu mensaje; si es urgente, avísame por aquí para notificarle de inmediato.`;
+
+          // Marcar cooldown SOLO DESPUÉS de confirmar que el mensaje se envió
           await safeSendMessage(remoteJid, { text: replyText });
+          busyAutoRepliedAt.set(remoteJid, Date.now());
+          recordBusyStat();
 
           const alertHeader = isVipFamily
             ? `❤️ *Mensaje VIP de Familia (${reportName}):*`
@@ -3409,6 +3677,7 @@ async function handleBusyModeAndDelegatedIncoming({ remoteJid, pushName, cleanTe
         }
 
         // FASE 3: Mensajes adicionales posteriores (Cero repetición en el chat del contacto, reenvío silencioso al grupo LILA)
+        recordBusyStat();
         const followUpHeader = isUrgent
           ? `🚨 *${reportName} insistió con urgencia en Modo Ocupado:*`
           : `📌 *${reportName} agregó en Modo Ocupado:*`;
@@ -3418,141 +3687,197 @@ async function handleBusyModeAndDelegatedIncoming({ remoteJid, pushName, cleanTe
       } catch (err) {
         console.error("[LILA] Error en temporizador de Modo Ocupado:", err.message);
       }
-    }, 35000),
+    }, 20000),
   };
   busyPendingTimers.set(remoteJid, pending);
 }
 
-// --- INICIALIZACIÓN DE WHATSAPP (Baileys) - NUNCA BORRA SESIONES SIGNAL ---
+// --- INICIALIZACIÓN BLINDADA DE WHATSAPP (Baileys) CON BACKOFF, CACHÉ DE VERSIÓN Y WATCHDOG 24/7 ---
 let reconnectTimer = null;
 
+function scheduleWhatsAppReconnect(delayMs = 5000, reason = "close") {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  const clampedDelay = Math.min(Math.max(delayMs, 3000), 60000);
+  console.log(`[LILA] 🔁 Reintento de conexión WhatsApp programado en ${Math.round(clampedDelay / 1000)}s (motivo: ${reason})`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startWhatsApp().catch((err) => {
+      console.error("[LILA] ⚠️ Fallo al reconectar WhatsApp:", err.message);
+      reconnectAttempts = Math.min(reconnectAttempts + 1, 6);
+      const nextDelay = Math.min(5000 * Math.pow(2, reconnectAttempts - 1), 30000);
+      scheduleWhatsAppReconnect(nextDelay, "retry_after_error");
+    });
+  }, clampedDelay);
+}
+
+async function getSafeBaileysVersion() {
+  try {
+    const versionPromise = fetchLatestBaileysVersion();
+    const timeoutPromise = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error("Timeout obteniendo versión de Baileys")), 7000)
+    );
+    const res = await Promise.race([versionPromise, timeoutPromise]);
+    if (res?.version && Array.isArray(res.version)) {
+      cachedBaileysVersion = res.version;
+      return cachedBaileysVersion;
+    }
+  } catch (err) {
+    console.warn(`[LILA] ⚠️ Usando versión Baileys en caché (${cachedBaileysVersion.join(".")}) por fallo temporal: ${err.message}`);
+  }
+  return cachedBaileysVersion;
+}
+
 async function startWhatsApp() {
+  if (isStartingWhatsApp) {
+    console.log("[LILA] ⏳ Inicio de WhatsApp ya en curso; evitando solapamiento.");
+    return;
+  }
+  isStartingWhatsApp = true;
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
-  if (sock) {
-    try {
-      sock.ev.removeAllListeners();
-      sock.end();
-    } catch (_) {}
-    sock = null;
-  }
 
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
-  const origKeysSet = state.keys.set.bind(state.keys);
-  state.keys.set = async (data) => {
-    await origKeysSet(data);
-    scheduleSyncAuthToMongo(1500);
-  };
-  const { version } = await fetchLatestBaileysVersion();
-  const signalKeyStore = makeCacheableSignalKeyStore(state.keys, silentLogger);
-
-  sock = makeWASocket({
-    version,
-    auth: {
-      creds: state.creds,
-      keys: signalKeyStore,
-    },
-    logger: silentLogger,
-    printQRInTerminal: true,
-    browser: ["LILA Cloud", "Chrome", "2.0.0"],
-    syncFullHistory: false,
-    markOnlineOnConnect: true,
-    msgRetryCounterCache,
-    getMessage: async (key) => {
-      if (!key?.id) return undefined;
-      if (key.remoteJid && sentMessagesCache.has(`${key.remoteJid}:${key.id}`)) {
-        return sentMessagesCache.get(`${key.remoteJid}:${key.id}`);
-      }
-      if (sentMessagesCache.has(key.id)) {
-        return sentMessagesCache.get(key.id);
-      }
-      return undefined;
-    },
-  });
-
-  sock.ev.on("creds.update", async () => {
-    await saveCreds();
-    scheduleSyncAuthToMongo(500);
-  });
-
-  // Sincronización automática de la agenda de contactos y chats del teléfono en WhatsApp
-  sock.ev.on("contacts.upsert", (contacts) => {
-    ingestBaileysContactsList(contacts);
-  });
-  sock.ev.on("contacts.update", (updates) => {
-    ingestBaileysContactsList(updates);
-  });
-  sock.ev.on("chats.upsert", (chats) => {
-    ingestBaileysContactsList(chats);
-  });
-  sock.ev.on("messaging-history.set", ({ contacts, chats }) => {
-    if (Array.isArray(contacts)) ingestBaileysContactsList(contacts);
-    if (Array.isArray(chats)) ingestBaileysContactsList(chats);
-  });
-
-  sock.ev.on("connection.update", async (update) => {
-    const { connection, lastDisconnect, qr } = update;
-    if (qr) {
-      connectionStatus = "qr_ready";
-      latestQrDataUrl = await QRCode.toDataURL(qr);
-      console.log("[LILA] Código QR listo en /qr.");
+  try {
+    if (sock) {
+      try {
+        sock.ev.removeAllListeners();
+        sock.end();
+      } catch (_) {}
+      sock = null;
     }
-    if (connection === "open") {
-      connectionStatus = "connected";
-      latestQrDataUrl = null;
-      connectedNumber = sock.user?.id?.split(":")[0] || "Conectado";
-      console.log(`[LILA] ✅ WhatsApp conectado 24/7 (+${connectedNumber})`);
-      if (typeof sock.uploadPreKeys === "function") {
-        sock.uploadPreKeys(100).catch(() => {});
-      }
-      scheduleSyncAuthToMongo(500);
-      setTimeout(async () => {
-        try {
-          await syncWhatsAppGroups();
-          const ownerNum = OWNER_PHONE || connectedNumber;
-          const ownerJids = ["218249585266876@lid"];
-          if (ownerNum) ownerJids.push(`${ownerNum}@s.whatsapp.net`);
-          if (typeof sock.assertSessions === "function") {
-            await sock.assertSessions(ownerJids, false).catch(() => {});
-          }
-          if (!cloudState.whatsappHandshakeSentV4) {
-            cloudState.whatsappHandshakeSentV4 = true;
-            saveCloudState();
-            const notifyJid = getOwnerNotificationJid();
-            if (notifyJid) {
-              await safeSendMessage(notifyJid, {
-                text: "🤖 *LILA:* ✅ Puntero de llaves PreKey alineado y canal bidireccional activo 24/7, Señor Carlos.",
-              }).catch((e) => console.error("[LILA] Error en saludo inicial grupo:", e.message));
-            }
-          }
-        } catch (_) {}
-      }, 2500);
-    }
-    if (connection === "close") {
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-      connectionStatus = "disconnected";
-      console.log(`[LILA] Desconectado (${statusCode}). Reconectando: ${shouldReconnect}`);
-      if (shouldReconnect) {
-        scheduleSyncAuthToMongo(500);
-        if (reconnectTimer) clearTimeout(reconnectTimer);
-        reconnectTimer = setTimeout(() => {
-          startWhatsApp().catch((err) => console.error("Error reconectando WhatsApp:", err.message));
-        }, 3500);
-      } else {
-        if (fs.existsSync(AUTH_FOLDER)) {
-          fs.rmSync(AUTH_FOLDER, { recursive: true, force: true });
+
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
+    const origKeysSet = state.keys.set.bind(state.keys);
+    state.keys.set = async (data) => {
+      await origKeysSet(data);
+      scheduleSyncAuthToMongo(4000);
+    };
+    const version = await getSafeBaileysVersion();
+    const signalKeyStore = makeCacheableSignalKeyStore(state.keys, silentLogger);
+
+    sock = makeWASocket({
+      version,
+      auth: {
+        creds: state.creds,
+        keys: signalKeyStore,
+      },
+      logger: silentLogger,
+      printQRInTerminal: true,
+      browser: ["LILA Cloud", "Chrome", "2.0.0"],
+      syncFullHistory: false,
+      markOnlineOnConnect: true,
+      keepAliveIntervalMs: 25000,
+      connectTimeoutMs: 30000,
+      defaultQueryTimeoutMs: 25000,
+      msgRetryCounterCache,
+      getMessage: async (key) => {
+        if (!key?.id) return undefined;
+        if (key.remoteJid && sentMessagesCache.has(`${key.remoteJid}:${key.id}`)) {
+          return sentMessagesCache.get(`${key.remoteJid}:${key.id}`);
         }
-        await clearAuthFromMongo();
-        if (reconnectTimer) clearTimeout(reconnectTimer);
-        reconnectTimer = setTimeout(() => {
-          startWhatsApp().catch((err) => console.error("Error reiniciando WhatsApp:", err.message));
-        }, 2000);
+        if (sentMessagesCache.has(key.id)) {
+          return sentMessagesCache.get(key.id);
+        }
+        return undefined;
+      },
+    });
+
+    sock.ev.on("creds.update", async () => {
+      await saveCreds();
+      scheduleSyncAuthToMongo(1500);
+    });
+
+    // Sincronización automática de la agenda de contactos y chats del teléfono en WhatsApp
+    sock.ev.on("contacts.upsert", (contacts) => {
+      ingestBaileysContactsList(contacts);
+    });
+    sock.ev.on("contacts.update", (updates) => {
+      ingestBaileysContactsList(updates);
+    });
+    sock.ev.on("chats.upsert", (chats) => {
+      ingestBaileysContactsList(chats);
+    });
+    sock.ev.on("messaging-history.set", ({ contacts, chats }) => {
+      if (Array.isArray(contacts)) ingestBaileysContactsList(contacts);
+      if (Array.isArray(chats)) ingestBaileysContactsList(chats);
+    });
+
+    sock.ev.on("connection.update", async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+      if (qr) {
+        connectionStatus = "qr_ready";
+        latestQrDataUrl = await QRCode.toDataURL(qr);
+        console.log("[LILA] Código QR listo en /qr.");
+        if (cloudState.telegramChatId && Date.now() - lastTelegramDisconnectAlertAt > 30 * 60 * 1000) {
+          lastTelegramDisconnectAlertAt = Date.now();
+          sendTelegramMessage(
+            cloudState.telegramChatId,
+            "⚠️ Señor Carlos, WhatsApp cerró la vinculación y requiere escanear el código QR en /qr."
+          ).catch(() => {});
+        }
       }
-    }
-  });
+      if (connection === "open") {
+        connectionStatus = "connected";
+        reconnectAttempts = 0;
+        lastDisconnectCode = null;
+        lastDisconnectAt = null;
+        lastConnectedAt = Date.now();
+        latestQrDataUrl = null;
+        connectedNumber = sock.user?.id?.split(":")[0] || "Conectado";
+        console.log(`[LILA] ✅ WhatsApp conectado 24/7 (+${connectedNumber})`);
+        if (typeof sock.uploadPreKeys === "function") {
+          sock.uploadPreKeys(100).catch(() => {});
+        }
+        scheduleSyncAuthToMongo(1500);
+        setTimeout(async () => {
+          try {
+            await syncWhatsAppGroups();
+            const ownerNum = OWNER_PHONE || connectedNumber;
+            const ownerJids = ["218249585266876@lid"];
+            if (ownerNum) ownerJids.push(`${ownerNum}@s.whatsapp.net`);
+            if (typeof sock.assertSessions === "function") {
+              await sock.assertSessions(ownerJids, false).catch(() => {});
+            }
+            if (!cloudState.whatsappHandshakeSentV4) {
+              cloudState.whatsappHandshakeSentV4 = true;
+              saveCloudState();
+              const notifyJid = getOwnerNotificationJid();
+              if (notifyJid) {
+                await safeSendMessage(notifyJid, {
+                  text: "🤖 *LILA:* ✅ Puntero de llaves PreKey alineado y canal bidireccional activo 24/7, Señor Carlos.",
+                }).catch((e) => console.error("[LILA] Error en saludo inicial grupo:", e.message));
+              }
+            }
+          } catch (_) {}
+        }, 2500);
+      }
+      if (connection === "close") {
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+        connectionStatus = "disconnected";
+        lastDisconnectCode = statusCode || "unknown";
+        lastDisconnectAt = Date.now();
+        console.log(`[LILA] Desconectado (código: ${lastDisconnectCode}). Reconectando: ${shouldReconnect}`);
+
+        if (shouldReconnect) {
+          scheduleSyncAuthToMongo(1000);
+          reconnectAttempts = Math.min(reconnectAttempts + 1, 6);
+          // Si es código 440 (conflicto de sesión / failover), esperar 25s para no entrar en bucle de expulsiones
+          const delayMs =
+            statusCode === 440 || statusCode === DisconnectReason.connectionReplaced
+              ? 25000
+              : Math.min(4000 * Math.pow(2, reconnectAttempts - 1), 30000);
+          scheduleWhatsAppReconnect(delayMs, `close_${lastDisconnectCode}`);
+        } else {
+          if (fs.existsSync(AUTH_FOLDER)) {
+            fs.rmSync(AUTH_FOLDER, { recursive: true, force: true });
+          }
+          await clearAuthFromMongo();
+          scheduleWhatsAppReconnect(3000, "logged_out_reset");
+        }
+      }
+    });
 
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
     try {
@@ -3715,23 +4040,27 @@ async function startWhatsApp() {
           }
         }
 
-        // Guardar en memoria y en chat_logs de MongoDB (solo textos livianos) para que LILA recuerde qué dijo Mamá o cualquier contacto
+        // Guardar en memoria y en chat_logs de MongoDB (solo textos relevantes; con TTL automático de 7 días para no llenar MongoDB/Render)
         if (!msg.key.fromMe && msgAgeSeconds <= 120) {
-          const logEntry = {
-            from: pushName,
-            jid: remoteJid,
-            body: isVoiceNoteCommand ? `🎙️ [Nota de voz]: ${cleanText}` : cleanText,
-            dateStr: todayDateStr,
-            time: nowCol,
-            timestamp: Date.now(),
-          };
-          inboxMessages.push(logEntry);
-          if (inboxMessages.length > 150) inboxMessages.shift();
-          if (isMongoConnected && mongoDb) {
-            mongoDb
-              .collection("chat_logs")
-              .insertOne(logEntry)
-              .catch(() => {});
+          const isTinyGroupNoise = isGroup && cleanText.length <= 2 && !isVoiceNoteCommand;
+          if (!isTinyGroupNoise) {
+            const logEntry = {
+              from: pushName,
+              jid: remoteJid,
+              body: isVoiceNoteCommand ? `🎙️ [Nota de voz]: ${cleanText}` : cleanText,
+              dateStr: todayDateStr,
+              time: nowCol,
+              timestamp: Date.now(),
+              createdAt: new Date(),
+            };
+            inboxMessages.push(logEntry);
+            if (inboxMessages.length > 150) inboxMessages.shift();
+            if (isMongoConnected && mongoDb) {
+              mongoDb
+                .collection("chat_logs")
+                .insertOne(logEntry)
+                .catch(() => {});
+            }
           }
         }
 
@@ -3885,6 +4214,17 @@ async function startWhatsApp() {
       console.error("[LILA] Error controlado en messages.upsert:", err.message);
     }
   });
+  } catch (initErr) {
+    console.error("[LILA] ⚠️ Error crítico iniciando socket de WhatsApp:", initErr.message);
+    connectionStatus = "disconnected";
+    lastDisconnectCode = "start_error";
+    lastDisconnectAt = Date.now();
+    reconnectAttempts = Math.min(reconnectAttempts + 1, 6);
+    const nextDelay = Math.min(5000 * Math.pow(2, reconnectAttempts - 1), 30000);
+    scheduleWhatsAppReconnect(nextDelay, "start_exception");
+  } finally {
+    isStartingWhatsApp = false;
+  }
 }
 
 function requireAuth(req, res, next) {
@@ -4187,13 +4527,63 @@ async function pollGmailProactively() {
   }
 }
 
+// --- WATCHDOG 24/7 (VIGILANTE DE AUTO-REPARACIÓN SILENCIOSA PARA WHATSAPP, MONGODB Y MEMORIA RENDER) ---
+async function runWatchdogCheck() {
+  try {
+    // 1. Si MongoDB se desconectó, reintentar conexión
+    if (!isMongoConnected && MongoClient && MONGODB_URI) {
+      console.log("[LILA Watchdog] 🍃 Reintentando reconexión a MongoDB Atlas...");
+      await initMongo();
+    }
+
+    // 2. Si WhatsApp lleva > 45s en 'disconnected' y no hay ningún reintento ni arranque activo, auto-reparar
+    if (
+      connectionStatus === "disconnected" &&
+      !isStartingWhatsApp &&
+      !reconnectTimer &&
+      (!lastDisconnectAt || Date.now() - lastDisconnectAt > 45000)
+    ) {
+      console.log("[LILA Watchdog] 🛠️ WhatsApp detectado inactivo sin temporizador; ejecutando auto-reparación...");
+      await autoHealWhatsApp("watchdog", 8000);
+    }
+
+    // 3. Si WhatsApp lleva más de 3 minutos caído sin lograr reconectar, avisar al Señor Carlos por Telegram (máx. 1 vez cada 30 min)
+    if (
+      connectionStatus === "disconnected" &&
+      lastDisconnectAt &&
+      Date.now() - lastDisconnectAt > 3 * 60 * 1000 &&
+      cloudState.telegramChatId &&
+      Date.now() - lastTelegramDisconnectAlertAt > 30 * 60 * 1000
+    ) {
+      lastTelegramDisconnectAlertAt = Date.now();
+      await sendTelegramMessage(
+        cloudState.telegramChatId,
+        `⚠️ Señor Carlos, detecté que WhatsApp lleva más de 3 minutos desconectado (código: ${lastDisconnectCode || "red"}). Sigo intentando reconectar automáticamente; si desea forzar una reparación inmediata escríbame aquí: "Lila, repara WhatsApp".`
+      );
+    }
+
+    // 4. Purga automática si la memoria RSS supera 260 MB en Render (límite 512 MB)
+    const { rssMb } = getMemoryAndUptimeSummary();
+    if (rssMb > 260) {
+      const purged = purgeStaleRamCaches();
+      console.log(`[LILA Watchdog] 🧹 Memoria alta (${rssMb} MB); purgadas ${purged} entradas de caché.`);
+    }
+  } catch (err) {
+    console.error("[LILA Watchdog] Error controlado:", err.message);
+  }
+}
+
 setInterval(evaluateSchedules, 30 * 1000);
 setInterval(pollGmailProactively, 5 * 60 * 1000);
+setInterval(runWatchdogCheck, 60 * 1000);
+setInterval(() => {
+  purgeStaleRamCaches();
+}, 30 * 60 * 1000);
 
-// Auto-keepalive
+// Auto-keepalive con timeout estricto
 setInterval(() => {
   const selfUrl = process.env.RENDER_EXTERNAL_URL || "https://lila-server-3vxd.onrender.com";
-  fetch(`${selfUrl}/ping`).catch(() => {});
+  fetchWithTimeout(`${selfUrl}/ping`, {}, 8000).catch(() => {});
 }, 10 * 60 * 1000);
 
 // --- RUTAS HTTP ---
@@ -4206,15 +4596,28 @@ app.get("/ping", async (req, res) => {
   });
 });
 
+// Endpoint ultra-liviano (~25 bytes) para que LILA Desk consulte comandos remotos y Modo No Molestar sin gastar ancho de banda en Render
+app.get("/desk-poll", requireAuth, (req, res) => {
+  const cmds = pendingDeskCommands.splice(0, pendingDeskCommands.length);
+  res.json({
+    dnd: Boolean(cloudState.busyMode?.active),
+    cmds,
+  });
+});
+
 app.get("/status", requireAuth, async (req, res) => {
   const loc =
     cloudState.currentLocation?.placeName ||
     (cloudState.currentLocation?.wifiSsid ? `Wi-Fi: ${cloudState.currentLocation.wifiSsid}` : "Riohacha / Hatonuevo");
+  const mem = getMemoryAndUptimeSummary();
   res.json({
     ok: true,
     service: "LILA Cloud",
     whatsapp: connectionStatus,
     connectedNumber,
+    lastDisconnectCode,
+    memoryRssMb: mem.rssMb,
+    uptime: mem.uptimeStr,
     location: loc,
     busyMode: cloudState.busyMode,
     telegramLinked: Boolean(cloudState.telegramChatId),
@@ -4497,11 +4900,15 @@ let telegramOffset = 0;
 async function sendTelegramMessage(chatId, text) {
   if (!TELEGRAM_BOT_TOKEN || !chatId) return;
   try {
-    await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text }),
-    });
+    await fetchWithTimeout(
+      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: chatId, text }),
+      },
+      12000
+    );
   } catch (err) {
     console.error("[LILA Telegram] Error enviando mensaje:", err.message);
   }
@@ -4510,8 +4917,10 @@ async function sendTelegramMessage(chatId, text) {
 async function pollTelegramUpdates() {
   if (!TELEGRAM_BOT_TOKEN) return;
   try {
-    const res = await fetch(
-      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates?offset=${telegramOffset}&timeout=20`
+    const res = await fetchWithTimeout(
+      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates?offset=${telegramOffset}&timeout=20`,
+      {},
+      28000
     );
     if (res.ok) {
       const data = await res.json();
@@ -4556,6 +4965,9 @@ app.listen(PORT, async () => {
       console.error("[LILA] Error en inicialización de MongoDB:", e.message);
     }
   }
-  startWhatsApp().catch((err) => console.error("Error iniciando WhatsApp:", err));
+  startWhatsApp().catch((err) => {
+    console.error("Error iniciando WhatsApp:", err.message);
+    scheduleWhatsAppReconnect(5000, "initial_boot_error");
+  });
   startTelegramBot();
 });
