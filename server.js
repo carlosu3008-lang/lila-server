@@ -56,6 +56,62 @@ async function ensureMongoTtlIndexes() {
     // Auto-limpieza en MongoDB Atlas para no llenar jamás los 512 MB gratuitos ni el ancho de banda
     await mongoDb.collection("chat_logs").createIndex({ createdAt: 1 }, { expireAfterSeconds: 7 * 24 * 60 * 60 }).catch(() => {});
     await mongoDb.collection("sent_messages_cache").createIndex({ createdAt: 1 }, { expireAfterSeconds: 24 * 60 * 60 }).catch(() => {});
+    await mongoDb.collection("chat_history_cache").createIndex({ updatedAt: 1 }, { expireAfterSeconds: 24 * 60 * 60 }).catch(() => {});
+    await mongoDb.collection("delegated_chats_cache").createIndex({ updatedAt: 1 }, { expireAfterSeconds: 24 * 60 * 60 }).catch(() => {});
+  } catch (_) {}
+}
+
+async function hydrateVolatileStateFromMongo() {
+  if (!isMongoConnected || !mongoDb) return;
+  try {
+    // Cargar una sola vez al arranque (0 polling posterior para ahorrar ancho de banda en Atlas/Render)
+    const histDocs = await mongoDb.collection("chat_history_cache").find({}).sort({ updatedAt: -1 }).limit(18).toArray();
+    for (const doc of histDocs) {
+      if (doc && doc.jid && Array.isArray(doc.messages) && !chatHistoryByJid.has(doc.jid)) {
+        chatHistoryByJid.set(doc.jid, doc.messages.slice(-10));
+      }
+    }
+    const delDocs = await mongoDb.collection("delegated_chats_cache").find({}).limit(20).toArray();
+    const now = Date.now();
+    for (const doc of delDocs) {
+      if (doc && doc.jid && doc.data && (!doc.data.expiresAt || doc.data.expiresAt > now)) {
+        activeDelegatedChats.set(doc.jid, doc.data);
+      }
+    }
+    if (histDocs.length > 0 || delDocs.length > 0) {
+      console.log(`[LILA] 🍃 Restaurados desde MongoDB: ${histDocs.length} historiales y ${delDocs.length} delegaciones activas.`);
+    }
+  } catch (err) {
+    console.warn("[LILA] Aviso hidratando caché volátil desde MongoDB:", err.message);
+  }
+}
+
+async function persistChatHistoryToMongo(jid, historyArr) {
+  if (!isMongoConnected || !mongoDb || !jid || jid === "routine") return;
+  try {
+    const compact = (Array.isArray(historyArr) ? historyArr : [])
+      .slice(-8)
+      .map((m) => ({ role: m.role === "assistant" ? "assistant" : "user", text: String(m.text || "").slice(0, 600) }));
+    await mongoDb.collection("chat_history_cache").updateOne(
+      { jid: String(jid) },
+      { $set: { jid: String(jid), messages: compact, updatedAt: new Date() } },
+      { upsert: true }
+    );
+  } catch (_) {}
+}
+
+async function persistDelegatedChatToMongo(jid, dataObj) {
+  if (!isMongoConnected || !mongoDb || !jid) return;
+  try {
+    if (!dataObj) {
+      await mongoDb.collection("delegated_chats_cache").deleteOne({ jid: String(jid) });
+      return;
+    }
+    await mongoDb.collection("delegated_chats_cache").updateOne(
+      { jid: String(jid) },
+      { $set: { jid: String(jid), data: dataObj, updatedAt: new Date() } },
+      { upsert: true }
+    );
   } catch (_) {}
 }
 
@@ -77,6 +133,7 @@ async function initMongo() {
     mongoDb = mongoClient.db("lila");
     isMongoConnected = true;
     await ensureMongoTtlIndexes();
+    setTimeout(() => { hydrateVolatileStateFromMongo().catch(() => {}); }, 500);
     console.log("[LILA] 🍃 Conectado exitosamente a MongoDB Atlas (Base de datos: lila, TTL activo)");
   } catch (err) {
     console.error("[LILA] ⚠️ Error conectando a MongoDB Atlas:", err.message);
@@ -96,6 +153,10 @@ let lastTelegramDisconnectAlertAt = 0;
 let cachedBaileysVersion = [2, 3000, 1027934701];
 let isStartingWhatsApp = false;
 let reconnectAttempts = 0;
+let lastWatchdogProbeAt = 0;
+let lastDecryptedInboundAt = Date.now();
+let consecutiveCiphertextFailures = 0;
+const lastSessionAssertByJid = new Map();
 const serverStartedAt = Date.now();
 
 // --- PERSISTENCIA EN DISCO (cloud_state.json + schedules.json) + MONGODB ---
@@ -103,14 +164,16 @@ const STATE_FILE = path.join(__dirname, "cloud_state.json");
 const SCHEDULES_FILE = path.join(__dirname, "schedules.json");
 const AUTH_FOLDER = path.join(__dirname, "auth_info_baileys");
 
-// Restaurar creds.json desde SESSION_DATA si está configurada en Render (respaldo secundario)
-if (process.env.SESSION_DATA) {
+// NOTA: SESSION_DATA solo se usa como semilla de emergencia si NO existe creds.json ni se pidió un reset limpio de QR
+function maybeSeedFromEnvSessionData() {
+  if (!process.env.SESSION_DATA || cloudState.sessionResetPendingQr) return;
   try {
-    if (!fs.existsSync(AUTH_FOLDER)) fs.mkdirSync(AUTH_FOLDER, { recursive: true });
     const credsPath = path.join(AUTH_FOLDER, "creds.json");
+    if (fs.existsSync(credsPath)) return;
+    if (!fs.existsSync(AUTH_FOLDER)) fs.mkdirSync(AUTH_FOLDER, { recursive: true });
     const rawCreds = Buffer.from(process.env.SESSION_DATA.trim(), "base64").toString("utf-8");
     fs.writeFileSync(credsPath, rawCreds, "utf-8");
-    console.log("[LILA] ✅ Credenciales de WhatsApp restauradas desde SESSION_DATA.");
+    console.log("[LILA] ✅ Credenciales semilla restauradas desde SESSION_DATA.");
   } catch (err) {
     console.error("Error restaurando SESSION_DATA:", err.message);
   }
@@ -438,27 +501,29 @@ async function restoreAuthFromMongo() {
         }
       }
 
-      // Alinear firstUnuploadedPreKeyId con nextPreKeyId si falta la pre-key inicial en disco (repara sendRetryRequest y uploadPreKeys)
-      const credsPath = path.join(AUTH_FOLDER, "creds.json");
-      if (fs.existsSync(credsPath)) {
-        try {
-          const credsObj = JSON.parse(fs.readFileSync(credsPath, "utf-8"));
-          if (
-            credsObj &&
-            typeof credsObj.nextPreKeyId === "number" &&
-            typeof credsObj.firstUnuploadedPreKeyId === "number"
-          ) {
-            const firstPkFile = path.join(AUTH_FOLDER, `pre-key-${credsObj.firstUnuploadedPreKeyId}.json`);
-            if (!fs.existsSync(firstPkFile) || credsObj.firstUnuploadedPreKeyId < credsObj.nextPreKeyId) {
-              credsObj.firstUnuploadedPreKeyId = credsObj.nextPreKeyId;
-              fs.writeFileSync(credsPath, JSON.stringify(credsObj), "utf-8");
-              console.log(`[LILA] 🔑 Puntero PreKey alineado en ID ${credsObj.nextPreKeyId} para reintentos Signal limpios.`);
-            }
-          }
-        } catch (_) {}
+      // Podar pre-keys consumidas muy antiguas si se acumulan (> 250 archivos) SIN tocar firstUnuploadedPreKeyId de creds.json
+      const preKeyFiles = files
+        .map((f) => f.fileName)
+        .filter((name) => /^pre-key-\d+\.json$/.test(name || ""))
+        .map((name) => ({ name, num: parseInt(name.replace(/\D/g, ""), 10) || 0 }))
+        .sort((a, b) => a.num - b.num);
+
+      if (preKeyFiles.length > 250) {
+        const toPrune = preKeyFiles.slice(0, preKeyFiles.length - 150).map((x) => x.name);
+        for (const oldPk of toPrune) {
+          try {
+            const p = path.join(AUTH_FOLDER, oldPk);
+            if (fs.existsSync(p)) fs.unlinkSync(p);
+            lastSyncedAuthContent.delete(oldPk);
+          } catch (_) {}
+        }
+        await col.deleteMany({ fileName: { $in: toPrune } }).catch(() => {});
+        console.log(`[LILA] 🧹 Podadas ${toPrune.length} pre-keys antiguas consumidas en MongoDB/disco.`);
       }
 
       console.log(`[LILA] 🍃 ${restoredCount} archivos activos de sesión de WhatsApp restaurados desde MongoDB.`);
+    } else {
+      maybeSeedFromEnvSessionData();
     }
 
     // Restaurar caché de mensajes enviados para responder a cualquier solicitud Signal Retry tras reinicios
@@ -1140,6 +1205,20 @@ function resolveContactTarget(target, _depth = 0) {
   if (uniqueWordJids.length === 1) {
     return { ok: true, jid: uniqueWordJids[0], canonicalName: wordMatches[0].name, relationship: "general" };
   }
+  if (uniqueWordJids.length > 1) {
+    const byWordJid = new Map();
+    for (const m of wordMatches) {
+      if (!byWordJid.has(m.jid)) byWordJid.set(m.jid, m.name);
+    }
+    const wordList = [...byWordJid.entries()]
+      .map(([j, n]) => `${n} (${j.endsWith("@g.us") ? "Grupo" : j.endsWith("@lid") ? "Chat privado" : "+" + j.split("@")[0]})`)
+      .join(", ");
+    return {
+      ok: false,
+      ambiguous: true,
+      error: `Señor Carlos, encontré varios contactos con el nombre '${raw}': ${wordList}. ¿A cuál de ellos desea que le escriba?`,
+    };
+  }
 
   const matches = [];
   for (const [name, rawJid] of Object.entries(cloudState.learnedContacts)) {
@@ -1380,12 +1459,47 @@ async function sendOrReplyGmail({ to, subject, body, account = "Personal", inRep
   return { ok: true, id: data.id, threadId: data.threadId, account, to };
 }
 
+function extractCleanEmailBody(payload, maxChars = 1000) {
+  if (!payload || typeof payload !== "object") return "";
+  const decodeB64Url = (raw) => {
+    try {
+      const norm = String(raw || "").replace(/-/g, "+").replace(/_/g, "/");
+      return Buffer.from(norm, "base64").toString("utf-8");
+    } catch (_) {
+      return "";
+    }
+  };
+  let plain = "";
+  let htmlText = "";
+  const walk = (part) => {
+    if (!part) return;
+    const mime = String(part.mimeType || "").toLowerCase();
+    if (part.body && part.body.data) {
+      if (mime === "text/plain" && !plain) plain = decodeB64Url(part.body.data);
+      else if (mime === "text/html" && !htmlText) htmlText = decodeB64Url(part.body.data);
+    }
+    if (Array.isArray(part.parts)) {
+      for (const p of part.parts) walk(p);
+    }
+  };
+  walk(payload);
+  let text = plain;
+  if (!text && htmlText) {
+    text = htmlText
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<[^>]+>/g, " ");
+  }
+  text = String(text || "").replace(/\s+/g, " ").trim();
+  return text.length > maxChars ? text.slice(0, maxChars) + "..." : text;
+}
+
 async function queryGmailAccountLive(accountName, oauthCreds, query = "is:unread newer_than:2d", maxResults = 5) {
   const accessToken = await getAccessTokenFromOAuth(oauthCreds);
   if (!accessToken) return null;
 
   const listUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${encodeURIComponent(query)}&maxResults=${maxResults}`;
-  const listRes = await fetch(listUrl, { headers: { Authorization: `Bearer ${accessToken}` } });
+  const listRes = await fetchWithTimeout(listUrl, { headers: { Authorization: `Bearer ${accessToken}` } }, 12000);
   if (!listRes.ok) throw new Error(`Gmail API (${accountName}) HTTP ${listRes.status}`);
   const listData = await listRes.json();
   const messages = listData.messages || [];
@@ -1393,8 +1507,8 @@ async function queryGmailAccountLive(accountName, oauthCreds, query = "is:unread
 
   const detailed = [];
   for (const m of messages.slice(0, maxResults)) {
-    const msgUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID`;
-    const msgRes = await fetch(msgUrl, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const msgUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=full`;
+    const msgRes = await fetchWithTimeout(msgUrl, { headers: { Authorization: `Bearer ${accessToken}` } }, 12000);
     if (msgRes.ok) {
       const msgData = await msgRes.json();
       const headers = msgData.payload?.headers || [];
@@ -1403,6 +1517,7 @@ async function queryGmailAccountLive(accountName, oauthCreds, query = "is:unread
       const emailAddress = emailMatch ? emailMatch[1].trim() : from.trim();
       const subject = headers.find((h) => h.name.toLowerCase() === "subject")?.value || "Sin asunto";
       const messageIdHeader = headers.find((h) => h.name.toLowerCase() === "message-id")?.value || null;
+      const bodyClean = extractCleanEmailBody(msgData.payload, 1000);
       detailed.push({
         id: m.id,
         threadId: msgData.threadId,
@@ -1411,7 +1526,7 @@ async function queryGmailAccountLive(accountName, oauthCreds, query = "is:unread
         from,
         emailAddress,
         subject,
-        snippet: msgData.snippet || "",
+        snippet: bodyClean || msgData.snippet || "",
       });
     }
   }
@@ -2022,6 +2137,37 @@ const CLOUD_TOOLS_DECLARATIONS = [
     },
   },
   {
+    name: "delete_or_edit_finance_transaction",
+    description:
+      "Elimina o edita un movimiento financiero (gasto o ingreso) registrado previamente si el Señor Carlos indica que lo anotó mal o desea corregirlo/borrarlo.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        action: {
+          type: "STRING",
+          description: "'delete' para eliminar el movimiento o 'edit' para actualizar monto, descripción o tipo.",
+        },
+        query: {
+          type: "STRING",
+          description: "Descripción, palabra clave o monto aproximado del movimiento a localizar (si se omite, toma el más reciente).",
+        },
+        newAmount: {
+          type: "NUMBER",
+          description: "Nuevo monto en COP (solo para action='edit').",
+        },
+        newDescription: {
+          type: "STRING",
+          description: "Nueva descripción (solo para action='edit').",
+        },
+        newType: {
+          type: "STRING",
+          description: "Nuevo tipo: 'expense' o 'income' (solo para action='edit').",
+        },
+      },
+      required: ["action"],
+    },
+  },
+  {
     name: "diagnose_and_repair_system",
     description:
       "Ejecuta un autodiagnóstico profundo en vivo de WhatsApp (incluyendo reconexión automática si está 'disconnected'), MongoDB Atlas, memoria RAM de Render, llaves Signal, Modo No Molestar, rutinas y correos. Si applyFix es true, LILA se auto-repara en caliente (reconecta WhatsApp y MongoDB, limpia caché y repara contactos).",
@@ -2077,7 +2223,22 @@ function purgeStaleRamCaches() {
   for (const [k, del] of activeDelegatedChats.entries()) {
     if (del?.expiresAt && now > del.expiresAt) {
       activeDelegatedChats.delete(k);
+      persistDelegatedChatToMongo(k, null).catch(() => {});
       purged++;
+    }
+  }
+  // Expirar comandos remotos a LILA Desk (>15 min sin respuesta) y avisar si el portátil está apagado
+  for (let i = pendingDeskCommands.length - 1; i >= 0; i--) {
+    const c = pendingDeskCommands[i];
+    if (c?.expiresAt && now > c.expiresAt) {
+      pendingDeskCommands.splice(i, 1);
+      purged++;
+      const alertTxt = `⏱️ Señor Carlos, la orden remota para su portátil ("${c.command}") expiró tras 15 minutos sin respuesta. Parece que el portátil está apagado o desconectado.`;
+      if (typeof notifyOwnerOnAllChannels === "function") {
+        notifyOwnerOnAllChannels(alertTxt).catch(() => {});
+      } else if (cloudState.lilaGroupJid && typeof safeSendMessage === "function") {
+        safeSendMessage(cloudState.lilaGroupJid, { text: alertTxt }).catch(() => {});
+      }
     }
   }
   // Limitar conversaciones en chatHistoryByJid a máximo 18 chats activos para mantener baja la RAM en Render
@@ -2091,11 +2252,11 @@ function purgeStaleRamCaches() {
   return purged;
 }
 
-async function autoHealWhatsApp(origin = "manual", waitForOpenMs = 10000) {
-  if (connectionStatus === "connected" && sock) {
+async function autoHealWhatsApp(origin = "manual", waitForOpenMs = 10000, forceRestart = false) {
+  if (!forceRestart && connectionStatus === "connected" && sock) {
     return { ok: true, status: "connected", detail: "WhatsApp ya estaba conectado y operativo." };
   }
-  if (connectionStatus === "qr_ready") {
+  if (!forceRestart && connectionStatus === "qr_ready") {
     return {
       ok: false,
       status: "qr_ready",
@@ -2103,7 +2264,16 @@ async function autoHealWhatsApp(origin = "manual", waitForOpenMs = 10000) {
     };
   }
 
-  console.log(`[LILA AutoHeal] 🛠️ Iniciando auto-reparación de WhatsApp (origen: ${origin}, estado: ${connectionStatus}, último código: ${lastDisconnectCode})`);
+  console.log(`[LILA AutoHeal] 🛠️ Iniciando auto-reparación de WhatsApp (origen: ${origin}, force: ${forceRestart}, estado: ${connectionStatus}, último código: ${lastDisconnectCode})`);
+  if (forceRestart && sock) {
+    try {
+      sock.ev.removeAllListeners();
+      sock.ws?.close?.();
+      sock.end?.();
+    } catch (_) {}
+    sock = null;
+    connectionStatus = "disconnected";
+  }
 
   // 1. Verificar que creds.json exista en disco; si falta, restaurarlo desde MongoDB Atlas
   const credsPath = path.join(AUTH_FOLDER, "creds.json");
@@ -2166,15 +2336,19 @@ async function runSelfDiagnosticAndRepair(applyFix = false) {
     }
   }
 
-  // 0.2 Revisar salud de WhatsApp (solo cuando ya arrancó el servidor; durante el arranque inicial aún es 'initializing')
-  if (connectionStatus !== "connected" && (connectionStatus !== "initializing" || Date.now() - serverStartedAt > 25000)) {
+  // 0.2 Revisar salud de WhatsApp (o forzar reciclaje limpio de socket zombi cuando applyFix === true)
+  const isDisconnected = connectionStatus !== "connected" && (connectionStatus !== "initializing" || Date.now() - serverStartedAt > 25000);
+  if (isDisconnected) {
     issues.push(
       `WhatsApp se encuentra en estado '${connectionStatus}'${lastDisconnectCode ? ` (último código de cierre: ${lastDisconnectCode})` : ""}.`
     );
     if (applyFix) {
-      const healRes = await autoHealWhatsApp("diagnose_and_repair", 10000);
+      const healRes = await autoHealWhatsApp("diagnose_and_repair", 10000, true);
       fixesApplied.push(healRes.detail);
     }
+  } else if (applyFix && connectionStatus === "connected" && Date.now() - serverStartedAt > 60000) {
+    const healRes = await autoHealWhatsApp("manual_force_refresh", 10000, true);
+    fixesApplied.push(`Socket de WhatsApp reciclado preventivamente en caliente (${healRes.status}).`);
   }
 
   // 0.3 Limpieza preventiva de cachés en RAM si el consumo supera 220 MB o se solicitó reparación
@@ -2406,6 +2580,45 @@ async function executeCloudToolCall(name, args) {
     }
     case "get_weather":
       return await getWeatherLive(args?.city || "");
+    case "delete_or_edit_finance_transaction": {
+      const finAct = String(args?.action || "delete").trim().toLowerCase();
+      const finQ = String(args?.query || "").trim().toLowerCase();
+      if (!Array.isArray(cloudState.recentFinances)) cloudState.recentFinances = [];
+      let targetIdx = -1;
+      for (let i = cloudState.recentFinances.length - 1; i >= 0; i--) {
+        const item = cloudState.recentFinances[i];
+        const hay = `${item.description || ""} ${item.amount || ""} ${item.category || ""}`.toLowerCase();
+        if (!finQ || hay.includes(finQ)) {
+          targetIdx = i;
+          break;
+        }
+      }
+      if (targetIdx === -1) {
+        return `No encontré ningún movimiento financiero reciente que coincida con '${finQ || "el último registrado"}'.`;
+      }
+      const targetItem = cloudState.recentFinances[targetIdx];
+      if (finAct === "delete") {
+        cloudState.recentFinances.splice(targetIdx, 1);
+        saveCloudState(true);
+        if (isMongoConnected && mongoDb && targetItem.id) {
+          await mongoDb.collection("finances").deleteOne({ id: targetItem.id }).catch(() => {});
+        }
+        return `Movimiento eliminado correctamente: ${targetItem.description} ($${Number(targetItem.amount || 0).toLocaleString("es-CO")} COP).`;
+      }
+      if (args?.newAmount !== undefined && Number(args.newAmount) > 0) targetItem.amount = Number(args.newAmount);
+      if (args?.newDescription) targetItem.description = String(args.newDescription).trim();
+      if (args?.newType && ["expense", "income"].includes(String(args.newType).toLowerCase())) {
+        targetItem.type = String(args.newType).toLowerCase();
+      }
+      saveCloudState(true);
+      if (isMongoConnected && mongoDb && targetItem.id) {
+        await mongoDb.collection("finances").updateOne(
+          { id: targetItem.id },
+          { $set: { amount: targetItem.amount, description: targetItem.description, type: targetItem.type } }
+        ).catch(() => {});
+      }
+      return `Movimiento actualizado correctamente: ${targetItem.description} ($${Number(targetItem.amount || 0).toLocaleString("es-CO")} COP, ${targetItem.type === "income" ? "Ingreso" : "Gasto"}).`;
+    }
     case "check_gmail":
       return await checkGmailLive(args?.query || "is:unread newer_than:2d", args?.account || "All");
     case "send_or_reply_gmail": {
@@ -2467,6 +2680,16 @@ async function executeCloudToolCall(name, args) {
       return `Correo enviado exitosamente a ${sent.to} desde la cuenta ${sent.account} con el asunto "${finalSubject}".`;
     }
     case "add_agenda_event": {
+      const normNewTitle = String(args.title || "").trim().toLowerCase().replace(/\s+/g, " ");
+      const dupTask = (cloudState.agendaTasks || []).find(
+        (t) =>
+          !t.completed &&
+          t.dueDate === args.dueDate &&
+          String(t.title || "").trim().toLowerCase().replace(/\s+/g, " ") === normNewTitle
+      );
+      if (dupTask) {
+        return `Señor Carlos, el evento '${dupTask.title}' ya estaba registrado en su agenda para el ${dupTask.dueDate}. No se creó ningún duplicado.`;
+      }
       const { task, createdReminders } = createAgendaEventWithReminders({
         title: args.title,
         dueDate: args.dueDate,
@@ -2728,14 +2951,16 @@ async function executeCloudToolCall(name, args) {
       const objective = String(args.objective || "").trim();
 
       await safeSendMessage(resolved.jid, { text: initialMsg });
-      activeDelegatedChats.set(resolved.jid, {
+      const delPayload = {
         jid: resolved.jid,
         contactName: resolved.canonicalName || args.target,
         objective,
         history: [{ role: "lila", text: initialMsg }],
         expiresAt: Date.now() + 60 * 60 * 1000, // 1 hora de escucha activa
         turns: 0,
-      });
+      };
+      activeDelegatedChats.set(resolved.jid, delPayload);
+      persistDelegatedChatToMongo(resolved.jid, delPayload).catch(() => {});
       return `Conversación delegada iniciada con '${resolved.canonicalName}'. Ya le envié: "${initialMsg}" y quedo atenta a su respuesta para atenderla e informarle en el grupo LILA.`;
     }
     case "set_busy_mode": {
@@ -2772,14 +2997,16 @@ async function executeCloudToolCall(name, args) {
     case "execute_on_laptop": {
       const cmdText = String(args?.command || "").trim();
       if (!cmdText) return "Por favor indique qué comando desea ejecutar en su portátil.";
+      const nowMs = Date.now();
       const cmdObj = {
-        id: "desk_" + Date.now().toString(36),
+        id: "desk_" + nowMs.toString(36),
         command: cmdText,
-        createdAt: new Date().toISOString(),
+        createdAt: new Date(nowMs).toISOString(),
+        expiresAt: nowMs + 15 * 60 * 1000, // Expira a los 15 min si el portátil está apagado
       };
       pendingDeskCommands.push(cmdObj);
       if (pendingDeskCommands.length > 20) pendingDeskCommands.shift();
-      return `Orden remota encolada para LILA Desk (su portátil): "${cmdText}". En cuanto su portátil sincronice, la ejecutará y le enviará el resultado aquí al grupo LILA.`;
+      return `Orden remota encolada para LILA Desk (su portátil): "${cmdText}". Caducará automáticamente en 15 minutos si el portátil está apagado.`;
     }
     case "search_web_live": {
       return await searchWebLive(String(args?.query || ""));
@@ -2795,6 +3022,123 @@ async function executeCloudToolCall(name, args) {
   }
 }
 
+// --- TRADUCCIÓN EN CACHÉ DE LAS HERRAMIENTAS DE CLOUD AL FORMATO OPENAI/GROQ ---
+let _cachedGroqTools = null;
+function convertGeminiSchemaToJsonSchema(schema) {
+  if (!schema || typeof schema !== "object") return { type: "object", properties: {} };
+  const out = {};
+  if (schema.type) out.type = String(schema.type).toLowerCase();
+  if (schema.description) out.description = schema.description;
+  if (Array.isArray(schema.enum)) out.enum = schema.enum;
+  if (schema.properties && typeof schema.properties === "object") {
+    out.properties = {};
+    for (const [k, v] of Object.entries(schema.properties)) {
+      out.properties[k] = convertGeminiSchemaToJsonSchema(v);
+    }
+  }
+  if (schema.items) out.items = convertGeminiSchemaToJsonSchema(schema.items);
+  if (Array.isArray(schema.required)) out.required = schema.required;
+  return out;
+}
+
+function getGroqToolsDeclarations() {
+  if (_cachedGroqTools) return _cachedGroqTools;
+  _cachedGroqTools = CLOUD_TOOLS_DECLARATIONS.map((decl) => ({
+    type: "function",
+    function: {
+      name: decl.name,
+      description: decl.description || "",
+      parameters: convertGeminiSchemaToJsonSchema(decl.parameters || { type: "OBJECT", properties: {} }),
+    },
+  }));
+  return _cachedGroqTools;
+}
+
+async function callGroqWithToolsFallback(systemPrompt, history, userPrompt, enableTools = false, onProgress = null) {
+  if (!GROQ_API_KEY) return { ok: false, error: "Sin GROQ_API_KEY" };
+  const groqModels = ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"];
+  let lastError = "";
+
+  for (const modelName of groqModels) {
+    try {
+      const messages = [
+        { role: "system", content: systemPrompt },
+        ...(Array.isArray(history) ? history.slice(-8).map((h) => ({ role: h.role === "assistant" ? "assistant" : "user", content: String(h.text || "").slice(0, 600) })) : []),
+        { role: "user", content: userPrompt },
+      ];
+      let lastToolSummary = "";
+
+      for (let step = 0; step < 4; step++) {
+        const bodyObj = {
+          model: modelName,
+          messages,
+          temperature: 0.3,
+          max_tokens: modelName.includes("gpt-oss") ? 1024 : 650,
+        };
+        if (enableTools) {
+          bodyObj.tools = getGroqToolsDeclarations();
+          bodyObj.tool_choice = "auto";
+        }
+
+        const res = await fetchWithTimeout(
+          "https://api.groq.com/openai/v1/chat/completions",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${GROQ_API_KEY}` },
+            body: JSON.stringify(bodyObj),
+          },
+          22000
+        );
+
+        if (!res.ok) {
+          const errTxt = await res.text();
+          lastError = `Groq (${modelName}) HTTP ${res.status}: ${errTxt.slice(0, 120)}`;
+          break;
+        }
+
+        const data = await res.json();
+        const msg = data?.choices?.[0]?.message || {};
+        const stepText = String(msg.content || "").replace(/<(?:think|thought|reasoning)>[\s\S]*?<\/(?:think|thought|reasoning)>/gi, "").trim();
+        const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+
+        if (enableTools && toolCalls.length > 0) {
+          if (stepText && onProgress) {
+            try { await onProgress(stepText); } catch (_) {}
+          }
+          messages.push({ role: "assistant", content: stepText || null, tool_calls: toolCalls });
+          const stepSummaries = [];
+          for (const tc of toolCalls) {
+            const fnName = tc?.function?.name || "";
+            let fnArgs = {};
+            try {
+              fnArgs = typeof tc?.function?.arguments === "string" ? JSON.parse(tc.function.arguments || "{}") : tc?.function?.arguments || {};
+            } catch (_) {
+              fnArgs = {};
+            }
+            const toolResult = await executeCloudToolCall(fnName, fnArgs);
+            stepSummaries.push(String(toolResult));
+            messages.push({
+              role: "tool",
+              tool_call_id: tc.id || `call_${Date.now()}`,
+              content: String(toolResult).slice(0, 2500),
+            });
+          }
+          lastToolSummary = stepSummaries.join("\n");
+          continue;
+        }
+
+        if (stepText) return { ok: true, text: stepText, model: `groq:${modelName}` };
+        if (lastToolSummary) return { ok: true, text: lastToolSummary, model: `groq:${modelName}` };
+        break;
+      }
+      if (lastToolSummary) return { ok: true, text: lastToolSummary, model: `groq:${modelName}` };
+    } catch (err) {
+      lastError = `Groq (${modelName}) Error: ${err.message}`;
+    }
+  }
+  return { ok: false, error: lastError };
+}
+
 // --- LLAMADA A GEMINI CON FUNCTION CALLING MULTIPASO Y AVISOS INTERMEDIOS ---
 async function callGeminiWithFallback(
   systemPrompt,
@@ -2804,7 +3148,10 @@ async function callGeminiWithFallback(
   userPromptText = ""
 ) {
   if (!GEMINI_API_KEY) return { ok: false, error: "Sin GEMINI_API_KEY" };
-  const modelsToTry = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"];
+  const hasInlineMedia = geminiContents.some((c) => Array.isArray(c?.parts) && c.parts.some((p) => p?.inlineData));
+  const modelsToTry = hasInlineMedia
+    ? ["gemini-2.5-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
+    : ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-2.5-flash"];
   let lastError = "";
 
   for (let i = 0; i < modelsToTry.length; i++) {
@@ -3027,6 +3374,48 @@ async function callGeminiWithFallback(
           return { ok: true, text: stepText || busyRes };
         }
 
+        // Guardia anti-alucinación: si la IA afirma haber registrado un gasto/ingreso sin llamar a record_finance_transaction
+        const claimedFinanceSaved =
+          /(he\s+(?:registrado|anotado|guardado).*(?:gasto|ingreso|pago|transferencia|movimiento)|(?:gasto|ingreso|pago)\s+(?:registrado|anotado|guardado))/i.test(
+            stepText
+          );
+        if (enableTools && claimedFinanceSaved && !calledTools.has("record_finance_transaction")) {
+          currentContents = [
+            ...currentContents,
+            { role: "model", parts: [{ text: stepText }] },
+            {
+              role: "user",
+              parts: [
+                {
+                  text: `[SISTEMA: Afirmaste haber guardado un movimiento financiero pero aún NO has invocado 'record_finance_transaction'. Invócala AHORA MISMO con amount, description y type para que quede guardado realmente.]`,
+                },
+              ],
+            },
+          ];
+          continue;
+        }
+
+        // Guardia anti-alucinación: si la IA afirma haber enviado una orden al portátil sin invocar execute_on_laptop
+        const claimedLaptopSent =
+          /(orden.*(?:enviada|encolada).*port[aá]til|he\s+enviado.*(?:port[aá]til|computador|pc|desk)|ya\s+mand[eé].*port[aá]til)/i.test(
+            stepText
+          );
+        if (enableTools && claimedLaptopSent && !calledTools.has("execute_on_laptop")) {
+          currentContents = [
+            ...currentContents,
+            { role: "model", parts: [{ text: stepText }] },
+            {
+              role: "user",
+              parts: [
+                {
+                  text: `[SISTEMA: Afirmaste haber enviado una orden al portátil pero aún NO has invocado 'execute_on_laptop'. Invoca 'execute_on_laptop' AHORA MISMO con el comando exacto.]`,
+                },
+              ],
+            },
+          ];
+          continue;
+        }
+
         if (stepText) return { ok: true, text: stepText };
         if (lastToolResultsSummary) return { ok: true, text: lastToolResultsSummary };
         break;
@@ -3226,7 +3615,7 @@ async function searchWebLive(query) {
   if (!cleanQ) return "No se proporcionó consulta de búsqueda.";
 
   if (GEMINI_API_KEY) {
-    const models = ["gemini-2.5-flash", "gemini-2.0-flash"];
+    const models = ["gemini-3.1-flash-lite", "gemini-2.5-flash"];
     for (const modelName of models) {
       try {
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${GEMINI_API_KEY}`;
@@ -3355,7 +3744,17 @@ async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, on
     busyStatusStr +
     ".\n" +
     "9. BÚSQUEDA WEB, BRIEFING MATUTINO Y CONTROL REMOTO DEL PORTÁTIL: Posees `search_web_live` para buscar información en tiempo real en Google, `get_daily_briefing` para entregarle el informe ejecutivo del día, y `execute_on_laptop` para enviar órdenes remotas a su portátil Windows (LILA Desk) cuando pida controlar música, ver batería o crear documentos en su PC. También puedes analizar imágenes (comprobantes de Nequi, horarios, tableros) y notas de voz que el Señor Carlos te envíe.\n" +
-    `11. FECHA Y HORA ACTUAL: Hoy es ${readable} (${dateStr}), hora actual en Colombia: ${timeStr}. ${locStr}${routinesInfo}${chatContextHint}${lastMailInfo}`;
+    `11. FECHA Y HORA ACTUAL: Hoy es ${readable} (${dateStr}), hora actual en Colombia: ${timeStr}. Próximos 14 días exactos: ${(() => {
+      const daysEs = ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"];
+      const base = new Date(`${dateStr}T12:00:00-05:00`);
+      const arr = [];
+      for (let d = 0; d < 14; d++) {
+        const dt = new Date(base.getTime() + d * 86400000);
+        const iso = dt.toISOString().slice(0, 10);
+        arr.push(`${daysEs[dt.getUTCDay()]} ${iso}`);
+      }
+      return arr.join(", ");
+    })()}. ${locStr}${routinesInfo}${chatContextHint}${lastMailInfo}`;
 
   const history = chatHistoryByJid.get(jid) || [];
   const userParts = [];
@@ -3374,34 +3773,27 @@ async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, on
     if (jid !== "routine") {
       history.push({ role: "user", text: userPrompt });
       history.push({ role: "assistant", text: gemRes.text });
-      if (history.length > 14) history.splice(0, history.length - 14);
+      if (history.length > 10) history.splice(0, history.length - 10);
       chatHistoryByJid.set(jid, history);
+      persistChatHistoryToMongo(jid, history).catch(() => {});
     }
     return gemRes.text;
   }
 
   if (GROQ_API_KEY) {
-    try {
-      const groqMessages = [
-        { role: "system", content: systemPrompt },
-        ...history.map((h) => ({ role: h.role, content: h.text })),
-        { role: "user", content: userPrompt },
-      ];
-      const res = await fetchWithTimeout(
-        "https://api.groq.com/openai/v1/chat/completions",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${GROQ_API_KEY}` },
-          body: JSON.stringify({ model: "llama-3.3-70b-versatile", messages: groqMessages, max_tokens: 450 }),
-        },
-        20000
-      );
-      if (res.ok) {
-        const data = await res.json();
-        const text = data?.choices?.[0]?.message?.content?.trim();
-        if (text) return text;
+    const groqRes = await callGroqWithToolsFallback(systemPrompt, history, userPrompt, allowTools, onProgress);
+    if (groqRes.ok && groqRes.text) {
+      if (jid !== "routine") {
+        history.push({ role: "user", text: userPrompt });
+        history.push({ role: "assistant", text: groqRes.text });
+        if (history.length > 14) history.splice(0, history.length - 14);
+        chatHistoryByJid.set(jid, history);
+        if (typeof persistChatHistoryToMongo === "function") {
+          persistChatHistoryToMongo(jid, history).catch(() => {});
+        }
       }
-    } catch (_) {}
+      return groqRes.text;
+    }
   }
 
   return `Señor Carlos, el nodo en la nube está activo pero los proveedores de IA devolvieron error temporal (${gemRes.error || "sin respuesta"}).`;
@@ -3825,10 +4217,13 @@ async function startWhatsApp() {
         lastConnectedAt = Date.now();
         latestQrDataUrl = null;
         connectedNumber = sock.user?.id?.split(":")[0] || "Conectado";
-        console.log(`[LILA] ✅ WhatsApp conectado 24/7 (+${connectedNumber})`);
-        if (typeof sock.uploadPreKeys === "function") {
-          sock.uploadPreKeys(100).catch(() => {});
+        if (cloudState.sessionResetPendingQr) {
+          cloudState.sessionResetPendingQr = false;
+          saveCloudState();
         }
+        console.log(`[LILA] ✅ WhatsApp conectado 24/7 (+${connectedNumber})`);
+        // NOTA: NO invocar sock.uploadPreKeys(100) manualmente en cada conexión; Baileys gestiona
+        // automáticamente su pool de PreKeys sin inflar el contador a decenas de miles.
         scheduleSyncAuthToMongo(1500);
         setTimeout(async () => {
           try {
@@ -3893,10 +4288,24 @@ async function startWhatsApp() {
 
         if (!msg.message) {
           if (msg.messageStubType === 2) {
-            console.log(`[LILA] 🔄 Negociando llave Signal entrante en ${remoteJid} (id: ${msgId})`);
+            consecutiveCiphertextFailures++;
+            const targetSessionJid = msg.key?.participant || remoteJid;
+            console.log(`[LILA] 🔄 Negociando llave Signal entrante en ${targetSessionJid} (id: ${msgId}, fallos seguidos: ${consecutiveCiphertextFailures})`);
+            const lastAssert = lastSessionAssertByJid.get(targetSessionJid) || 0;
+            if (targetSessionJid && typeof sock?.assertSessions === "function" && Date.now() - lastAssert > 60000) {
+              lastSessionAssertByJid.set(targetSessionJid, Date.now());
+              sock.assertSessions([targetSessionJid], true).catch(() => {});
+            }
+            if (consecutiveCiphertextFailures >= 6) {
+              consecutiveCiphertextFailures = 0;
+              console.warn("[LILA] ⚠️ Múltiples mensajes CIPHERTEXT indescifrables; reciclando socket Signal automáticamente...");
+              autoHealWhatsApp("ciphertext_auto_recovery", 10000, true).catch(() => {});
+            }
           }
           continue;
         }
+        consecutiveCiphertextFailures = 0;
+        lastDecryptedInboundAt = Date.now();
 
         // 1. FILTRO DE EDAD DEL MENSAJE (Evita que al reconectar o sincronizar WhatsApp Web responda comandos de hace 1 hora)
         const rawTs = msg.messageTimestamp;
@@ -4536,7 +4945,32 @@ async function runWatchdogCheck() {
       await initMongo();
     }
 
-    // 2. Si WhatsApp lleva > 45s en 'disconnected' y no hay ningún reintento ni arranque activo, auto-reparar
+    // 2. Detector activo de Socket Zombi: cada 10 min verificar con timeout de 10s que el WebSocket de WhatsApp responda de verdad
+    if (
+      connectionStatus === "connected" &&
+      sock &&
+      !isStartingWhatsApp &&
+      Date.now() - lastWatchdogProbeAt > 10 * 60 * 1000
+    ) {
+      lastWatchdogProbeAt = Date.now();
+      const wsClosed = sock.ws && typeof sock.ws.isClosed === "boolean" ? sock.ws.isClosed : false;
+      if (wsClosed) {
+        console.warn("[LILA Watchdog] 🧟 Socket Zombi detectado (ws.isClosed=true); reconectando...");
+        await autoHealWhatsApp("zombie_ws_closed", 8000, true);
+      } else if (typeof sock.sendPresenceUpdate === "function" && Date.now() - lastDecryptedInboundAt > 15 * 60 * 1000) {
+        try {
+          await Promise.race([
+            sock.sendPresenceUpdate("available"),
+            new Promise((_, reject) => setTimeout(() => reject(new Error("Watchdog presence timeout")), 10000)),
+          ]);
+        } catch (probeErr) {
+          console.warn(`[LILA Watchdog] 🧟 Socket Zombi detectado (${probeErr.message}); reciclando conexión...`);
+          await autoHealWhatsApp("zombie_probe_timeout", 8000, true);
+        }
+      }
+    }
+
+    // 2.5 Si WhatsApp lleva > 45s en 'disconnected' y no hay ningún reintento ni arranque activo, auto-reparar
     if (
       connectionStatus === "disconnected" &&
       !isStartingWhatsApp &&
@@ -4886,6 +5320,8 @@ app.get("/reset-session", requireAuth, async (req, res) => {
       fs.rmSync(AUTH_FOLDER, { recursive: true, force: true });
     }
     await clearAuthFromMongo();
+    cloudState.sessionResetPendingQr = true;
+    await saveCloudState(true);
     sentMessagesCache.clear();
     connectionStatus = "initializing";
     setTimeout(startWhatsApp, 2000);
