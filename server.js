@@ -12,6 +12,20 @@ const QRCode = require("qrcode");
 const pino = require("pino");
 const fs = require("fs");
 const path = require("path");
+const {
+  GEMINI_TEXT_MODELS,
+  GEMINI_MEDIA_MODELS,
+  GROQ_TOOL_MODELS,
+  LIMITS,
+} = require("./src/config/constants");
+const {
+  stripThinkingBlocks,
+  buildGroqTools,
+  buildNext14DaysCalendar,
+  evaluateUnifiedBusyModeGuard,
+} = require("./src/services/ai_helpers");
+const { extractCleanEmailBody } = require("./src/services/email_parser");
+const { registerUnifiedApiRoutes } = require("./src/routes/unified_api");
 
 const app = express();
 app.use(express.json({ limit: "5mb" }));
@@ -1459,40 +1473,7 @@ async function sendOrReplyGmail({ to, subject, body, account = "Personal", inRep
   return { ok: true, id: data.id, threadId: data.threadId, account, to };
 }
 
-function extractCleanEmailBody(payload, maxChars = 1000) {
-  if (!payload || typeof payload !== "object") return "";
-  const decodeB64Url = (raw) => {
-    try {
-      const norm = String(raw || "").replace(/-/g, "+").replace(/_/g, "/");
-      return Buffer.from(norm, "base64").toString("utf-8");
-    } catch (_) {
-      return "";
-    }
-  };
-  let plain = "";
-  let htmlText = "";
-  const walk = (part) => {
-    if (!part) return;
-    const mime = String(part.mimeType || "").toLowerCase();
-    if (part.body && part.body.data) {
-      if (mime === "text/plain" && !plain) plain = decodeB64Url(part.body.data);
-      else if (mime === "text/html" && !htmlText) htmlText = decodeB64Url(part.body.data);
-    }
-    if (Array.isArray(part.parts)) {
-      for (const p of part.parts) walk(p);
-    }
-  };
-  walk(payload);
-  let text = plain;
-  if (!text && htmlText) {
-    text = htmlText
-      .replace(/<style[\s\S]*?<\/style>/gi, " ")
-      .replace(/<script[\s\S]*?<\/script>/gi, " ")
-      .replace(/<[^>]+>/g, " ");
-  }
-  text = String(text || "").replace(/\s+/g, " ").trim();
-  return text.length > maxChars ? text.slice(0, maxChars) + "..." : text;
-}
+// extractCleanEmailBody importado desde ./src/services/email_parser.js
 
 async function queryGmailAccountLive(accountName, oauthCreds, query = "is:unread newer_than:2d", maxResults = 5) {
   const accessToken = await getAccessTokenFromOAuth(oauthCreds);
@@ -2179,6 +2160,29 @@ const CLOUD_TOOLS_DECLARATIONS = [
           description: "true para auto-reparar de inmediato (reconectar WhatsApp si está caído, reconectar MongoDB, limpiar cachés y corregir contactos); false si solo pide ver el diagnóstico sin reparar.",
         },
       },
+    },
+  },
+  {
+    name: "manage_unified_memory",
+    description:
+      "Guarda, consulta, lista u olvida recuerdos personales permanentes del Señor Carlos en el Cerebro Único MongoDB (compartido en tiempo real entre WhatsApp/Telegram y el portátil LILA Desk). Úsala siempre que diga 'recuerda que...', 'qué recuerdas de...', 'olvida que...'.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        action: {
+          type: "STRING",
+          description: "'save' (guardar recuerdo), 'recall' (buscar recuerdo), 'list' (listar todos), 'delete' (borrar un recuerdo).",
+        },
+        key: {
+          type: "STRING",
+          description: "Clave o tema corto del recuerdo (ej. 'profesor_redes', 'color_favorito', 'clave_wifi').",
+        },
+        value: {
+          type: "STRING",
+          description: "Dato exacto a recordar (solo para action='save').",
+        },
+      },
+      required: ["action"],
     },
   },
 ];
@@ -3017,6 +3021,64 @@ async function executeCloudToolCall(name, args) {
       await safeSendMessage(resolved.jid, { text: String(args.message) });
       return `Mensaje enviado exitosamente a '${resolved.canonicalName}': "${args.message}"`;
     }
+    case "manage_unified_memory": {
+      const mAct = String(args?.action || "list").trim().toLowerCase();
+      const mKey = String(args?.key || "").trim().toLowerCase().slice(0, 120);
+      const mVal = String(args?.value || "").trim().slice(0, 1000);
+      if (!cloudState.unifiedMemories || typeof cloudState.unifiedMemories !== "object") {
+        cloudState.unifiedMemories = {};
+      }
+      if (mAct === "save") {
+        if (!mKey || !mVal) return "Indique qué dato exacto desea que recuerde, Señor Carlos.";
+        const now = new Date();
+        cloudState.unifiedMemories[mKey] = { value: mVal, source: "cloud", updatedAt: now.toISOString() };
+        saveCloudState(true);
+        if (isMongoConnected && mongoDb) {
+          await mongoDb.collection("unified_memories").updateOne(
+            { key: mKey },
+            { $set: { key: mKey, value: mVal, source: "cloud", updatedAt: now } },
+            { upsert: true }
+          ).catch(() => {});
+        }
+        return `Recuerdo guardado en su Cerebro Único (disponible en WhatsApp, Telegram y su portátil): ${mKey} = ${mVal}.`;
+      }
+      if (mAct === "delete") {
+        if (!mKey) return "Indique qué recuerdo desea olvidar.";
+        let removed = 0;
+        for (const k of Object.keys(cloudState.unifiedMemories)) {
+          if (k === mKey || k.includes(mKey)) {
+            delete cloudState.unifiedMemories[k];
+            removed++;
+          }
+        }
+        saveCloudState(true);
+        if (isMongoConnected && mongoDb) {
+          const r = await mongoDb.collection("unified_memories").deleteMany({
+            key: { $regex: mKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" },
+          }).catch(() => ({ deletedCount: 0 }));
+          removed = Math.max(removed, r.deletedCount || 0);
+        }
+        return removed > 0 ? `Recuerdo relacionado con '${mKey}' eliminado de su Cerebro Único.` : `No encontré ningún recuerdo con '${mKey}'.`;
+      }
+      // recall / list: mezclar caché local + MongoDB Atlas
+      const merged = { ...cloudState.unifiedMemories };
+      if (isMongoConnected && mongoDb) {
+        try {
+          const docs = await mongoDb.collection("unified_memories").find({}).sort({ updatedAt: -1 }).limit(LIMITS.MAX_UNIFIED_MEMORIES).toArray();
+          for (const d of docs) {
+            if (d?.key && d?.value) merged[d.key] = { value: d.value, source: d.source || "cloud", updatedAt: d.updatedAt };
+          }
+        } catch (_) {}
+      }
+      const entries = Object.entries(merged);
+      if (entries.length === 0) return "Aún no tiene recuerdos guardados en su Cerebro Único.";
+      if (mAct === "recall" && mKey) {
+        const hits = entries.filter(([k, v]) => k.includes(mKey) || String(v.value || "").toLowerCase().includes(mKey));
+        if (hits.length === 0) return `No encontré recuerdos relacionados con '${mKey}'.`;
+        return "Recuerdos encontrados:\n" + hits.slice(0, 8).map(([k, v]) => `- ${k}: ${v.value}`).join("\n");
+      }
+      return "Recuerdos guardados en su Cerebro Único:\n" + entries.slice(0, 15).map(([k, v]) => `- ${k}: ${v.value}`).join("\n");
+    }
     default:
       return `Herramienta ${name} no reconocida.`;
   }
@@ -3024,39 +3086,15 @@ async function executeCloudToolCall(name, args) {
 
 // --- TRADUCCIÓN EN CACHÉ DE LAS HERRAMIENTAS DE CLOUD AL FORMATO OPENAI/GROQ ---
 let _cachedGroqTools = null;
-function convertGeminiSchemaToJsonSchema(schema) {
-  if (!schema || typeof schema !== "object") return { type: "object", properties: {} };
-  const out = {};
-  if (schema.type) out.type = String(schema.type).toLowerCase();
-  if (schema.description) out.description = schema.description;
-  if (Array.isArray(schema.enum)) out.enum = schema.enum;
-  if (schema.properties && typeof schema.properties === "object") {
-    out.properties = {};
-    for (const [k, v] of Object.entries(schema.properties)) {
-      out.properties[k] = convertGeminiSchemaToJsonSchema(v);
-    }
-  }
-  if (schema.items) out.items = convertGeminiSchemaToJsonSchema(schema.items);
-  if (Array.isArray(schema.required)) out.required = schema.required;
-  return out;
-}
-
 function getGroqToolsDeclarations() {
   if (_cachedGroqTools) return _cachedGroqTools;
-  _cachedGroqTools = CLOUD_TOOLS_DECLARATIONS.map((decl) => ({
-    type: "function",
-    function: {
-      name: decl.name,
-      description: decl.description || "",
-      parameters: convertGeminiSchemaToJsonSchema(decl.parameters || { type: "OBJECT", properties: {} }),
-    },
-  }));
+  _cachedGroqTools = buildGroqTools(CLOUD_TOOLS_DECLARATIONS);
   return _cachedGroqTools;
 }
 
 async function callGroqWithToolsFallback(systemPrompt, history, userPrompt, enableTools = false, onProgress = null) {
   if (!GROQ_API_KEY) return { ok: false, error: "Sin GROQ_API_KEY" };
-  const groqModels = ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"];
+  const groqModels = GROQ_TOOL_MODELS;
   let lastError = "";
 
   for (const modelName of groqModels) {
@@ -3067,6 +3105,7 @@ async function callGroqWithToolsFallback(systemPrompt, history, userPrompt, enab
         { role: "user", content: userPrompt },
       ];
       let lastToolSummary = "";
+      const calledTools = new Set();
 
       for (let step = 0; step < 4; step++) {
         const bodyObj = {
@@ -3098,7 +3137,7 @@ async function callGroqWithToolsFallback(systemPrompt, history, userPrompt, enab
 
         const data = await res.json();
         const msg = data?.choices?.[0]?.message || {};
-        const stepText = String(msg.content || "").replace(/<(?:think|thought|reasoning)>[\s\S]*?<\/(?:think|thought|reasoning)>/gi, "").trim();
+        const stepText = stripThinkingBlocks(msg.content || "");
         const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
 
         if (enableTools && toolCalls.length > 0) {
@@ -3109,6 +3148,7 @@ async function callGroqWithToolsFallback(systemPrompt, history, userPrompt, enab
           const stepSummaries = [];
           for (const tc of toolCalls) {
             const fnName = tc?.function?.name || "";
+            calledTools.add(fnName);
             let fnArgs = {};
             try {
               fnArgs = typeof tc?.function?.arguments === "string" ? JSON.parse(tc.function.arguments || "{}") : tc?.function?.arguments || {};
@@ -3125,6 +3165,16 @@ async function callGroqWithToolsFallback(systemPrompt, history, userPrompt, enab
           }
           lastToolSummary = stepSummaries.join("\n");
           continue;
+        }
+
+        // Guardia anti-alucinación unificada (también protege a Groq para Modo No Molestar)
+        if (enableTools) {
+          const busyGuard = evaluateUnifiedBusyModeGuard(userPrompt, stepText, calledTools);
+          if (busyGuard) {
+            calledTools.add("set_busy_mode");
+            const busyRes = await executeCloudToolCall("set_busy_mode", busyGuard.args);
+            return { ok: true, text: stepText || busyRes, model: `groq:${modelName}` };
+          }
         }
 
         if (stepText) return { ok: true, text: stepText, model: `groq:${modelName}` };
@@ -3149,9 +3199,7 @@ async function callGeminiWithFallback(
 ) {
   if (!GEMINI_API_KEY) return { ok: false, error: "Sin GEMINI_API_KEY" };
   const hasInlineMedia = geminiContents.some((c) => Array.isArray(c?.parts) && c.parts.some((p) => p?.inlineData));
-  const modelsToTry = hasInlineMedia
-    ? ["gemini-2.5-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
-    : ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-2.5-flash"];
+  const modelsToTry = hasInlineMedia ? GEMINI_MEDIA_MODELS : GEMINI_TEXT_MODELS;
   let lastError = "";
 
   for (let i = 0; i < modelsToTry.length; i++) {
@@ -3358,20 +3406,15 @@ async function callGeminiWithFallback(
           continue;
         }
 
-        // Guardia anti-alucinación: si la IA afirma haber activado/desactivado el Modo No Molestar / Modo Ocupado sin haber llamado a set_busy_mode
-        const claimedBusyModeChanged =
-          /(modo\s+(no\s+molestar|ocupado).*(activado|desactivado)|he\s+(activado|desactivado)\s+el\s+modo\s+(no\s+molestar|ocupado)|activar[eé]\s+el\s+modo\s+(no\s+molestar|ocupado))/i.test(
-            stepText
-          ) || /\b(activa|prende|pon|habilita|desactiva|apaga|quita).*(modo\s+no\s+molestar|no\s+molestar|modo\s+ocupado)\b/i.test(userPromptText);
-        if (enableTools && claimedBusyModeChanged && !calledTools.has("set_busy_mode")) {
-          const wantsOff = /\b(desactiva|apaga|quita|termina|sal\s+de|cancela)\b/i.test(userPromptText);
-          calledTools.add("set_busy_mode");
-          const busyRes = await executeCloudToolCall("set_busy_mode", {
-            active: !wantsOff,
-            reason: "en modo no molestar",
-          });
-          lastToolResultsSummary = busyRes;
-          return { ok: true, text: stepText || busyRes };
+        // Guardia anti-alucinación unificada (Modo No Molestar / Ocupado, cubre "voy al gym", "voy a dormir", etc.)
+        if (enableTools) {
+          const busyGuard = evaluateUnifiedBusyModeGuard(userPromptText, stepText, calledTools);
+          if (busyGuard) {
+            calledTools.add("set_busy_mode");
+            const busyRes = await executeCloudToolCall("set_busy_mode", busyGuard.args);
+            lastToolResultsSummary = busyRes;
+            return { ok: true, text: stepText || busyRes };
+          }
         }
 
         // Guardia anti-alucinación: si la IA afirma haber registrado un gasto/ingreso sin llamar a record_finance_transaction
@@ -3744,17 +3787,7 @@ async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, on
     busyStatusStr +
     ".\n" +
     "9. BÚSQUEDA WEB, BRIEFING MATUTINO Y CONTROL REMOTO DEL PORTÁTIL: Posees `search_web_live` para buscar información en tiempo real en Google, `get_daily_briefing` para entregarle el informe ejecutivo del día, y `execute_on_laptop` para enviar órdenes remotas a su portátil Windows (LILA Desk) cuando pida controlar música, ver batería o crear documentos en su PC. También puedes analizar imágenes (comprobantes de Nequi, horarios, tableros) y notas de voz que el Señor Carlos te envíe.\n" +
-    `11. FECHA Y HORA ACTUAL: Hoy es ${readable} (${dateStr}), hora actual en Colombia: ${timeStr}. Próximos 14 días exactos: ${(() => {
-      const daysEs = ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"];
-      const base = new Date(`${dateStr}T12:00:00-05:00`);
-      const arr = [];
-      for (let d = 0; d < 14; d++) {
-        const dt = new Date(base.getTime() + d * 86400000);
-        const iso = dt.toISOString().slice(0, 10);
-        arr.push(`${daysEs[dt.getUTCDay()]} ${iso}`);
-      }
-      return arr.join(", ");
-    })()}. ${locStr}${routinesInfo}${chatContextHint}${lastMailInfo}`;
+    `11. FECHA Y HORA ACTUAL: Hoy es ${readable} (${dateStr}), hora actual en Colombia: ${timeStr}. Próximos 14 días exactos: ${buildNext14DaysCalendar(dateStr)}. ${locStr}${routinesInfo}${chatContextHint}${lastMailInfo}`;
 
   const history = chatHistoryByJid.get(jid) || [];
   const userParts = [];
@@ -5388,6 +5421,15 @@ function startTelegramBot() {
   console.log("[LILA] ✈️ Bot de Telegram 24/7 activo.");
   pollTelegramUpdates();
 }
+
+// Registrar rutas unificadas del Bloque 4 (/api/memories, /api/busy-mode, /api/finances, /api/diagnose)
+registerUnifiedApiRoutes(app, {
+  secretKey: LILA_SECRET_KEY,
+  getMongo: () => ({ connected: isMongoConnected, db: mongoDb }),
+  getCloudState: () => cloudState,
+  saveCloudState,
+  executeCloudToolCall,
+});
 
 app.listen(PORT, async () => {
   console.log(`[LILA] 🚀 Servidor activo en puerto ${PORT}`);
