@@ -108,16 +108,21 @@ function registerUnifiedApiRoutes(app, deps) {
       if (!key) return res.status(400).json({ ok: false, error: "Se requiere 'key' o 'all: true'." });
 
       let deleted = 0;
-      for (const k of Object.keys(localMap)) {
-        if (k === key || k.includes(key)) {
+      for (const [k, v] of Object.entries(localMap)) {
+        const valStr = String((v && typeof v === "object" ? v.value : v) || "").toLowerCase();
+        if (k === key || k.includes(key) || valStr.includes(key)) {
           delete localMap[k];
           deleted++;
         }
       }
       saveCloudState(true);
       if (connected && db) {
+        const safeRegex = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         const r = await db.collection("unified_memories").deleteMany({
-          key: { $regex: key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" },
+          $or: [
+            { key: { $regex: safeRegex, $options: "i" } },
+            { value: { $regex: safeRegex, $options: "i" } },
+          ],
         });
         deleted = Math.max(deleted, r.deletedCount || 0);
       }
