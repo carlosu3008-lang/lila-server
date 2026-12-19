@@ -9,6 +9,9 @@
   let audioChunks = [];
   let isRecording = false;
   let busySending = false;
+  let laptopActionBusy = false;
+  let wakeLockSentinel = null;
+  let activeSpeakBtn = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -49,17 +52,76 @@
     return "$" + n.toLocaleString("es-CO");
   }
 
-  function speakIfEnabled(text) {
-    if (!ttsEnabled || !("speechSynthesis" in window)) return;
+  async function acquireWakeLock() {
     try {
-      window.speechSynthesis.cancel();
-      const clean = String(text || "").replace(/[*_`#]/g, "").slice(0, 600);
-      if (!clean) return;
+      if ("wakeLock" in navigator && !wakeLockSentinel) {
+        wakeLockSentinel = await navigator.wakeLock.request("screen");
+        wakeLockSentinel.addEventListener("release", () => {
+          wakeLockSentinel = null;
+        });
+      }
+    } catch (_) {}
+  }
+
+  async function releaseWakeLock() {
+    try {
+      if (wakeLockSentinel) {
+        await wakeLockSentinel.release();
+        wakeLockSentinel = null;
+      }
+    } catch (_) {}
+  }
+
+  function stopSpeaking() {
+    if ("speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch (_) {}
+    }
+    if (activeSpeakBtn) {
+      activeSpeakBtn.textContent = "🔊 Escuchar";
+      activeSpeakBtn = null;
+    }
+    releaseWakeLock();
+  }
+
+  function speakText(text, btnEl = null) {
+    if (!("speechSynthesis" in window)) {
+      showToast("Su navegador no soporta lectura en voz alta.");
+      return;
+    }
+    const clean = String(text || "").replace(/[*_`#]/g, "").slice(0, 900).trim();
+    if (!clean) return;
+    stopSpeaking();
+    try {
       const utt = new SpeechSynthesisUtterance(clean);
       utt.lang = "es-CO";
       utt.rate = 1.05;
+      utt.onstart = () => {
+        acquireWakeLock();
+        if (btnEl) {
+          activeSpeakBtn = btnEl;
+          btnEl.textContent = "⏹️ Parar";
+        }
+      };
+      const onFinish = () => {
+        if (btnEl && activeSpeakBtn === btnEl) {
+          btnEl.textContent = "🔊 Escuchar";
+          activeSpeakBtn = null;
+        }
+        releaseWakeLock();
+      };
+      utt.onend = onFinish;
+      utt.onerror = onFinish;
       window.speechSynthesis.speak(utt);
-    } catch (_) {}
+    } catch (_) {
+      releaseWakeLock();
+    }
+  }
+
+  function speakIfEnabled(text, btnEl = null) {
+    if (!ttsEnabled) return;
+    speakText(text, btnEl);
   }
 
   function updateTtsIcon() {
@@ -90,9 +152,28 @@
   function appendMessage(role, text) {
     const div = document.createElement("div");
     div.className = `msg ${role}`;
-    div.textContent = text;
+    const bodySpan = document.createElement("div");
+    bodySpan.textContent = text;
+    div.appendChild(bodySpan);
+
+    let speakBtn = null;
+    if (role === "assistant" && text) {
+      speakBtn = document.createElement("button");
+      speakBtn.type = "button";
+      speakBtn.className = "msg-speak-btn";
+      speakBtn.textContent = "🔊 Escuchar";
+      speakBtn.addEventListener("click", () => {
+        if (activeSpeakBtn === speakBtn) {
+          stopSpeaking();
+        } else {
+          speakText(text, speakBtn);
+        }
+      });
+      div.appendChild(speakBtn);
+    }
     chatMessages.appendChild(div);
     chatMessages.scrollTop = chatMessages.scrollHeight;
+    div._speakBtn = speakBtn;
     return div;
   }
 
@@ -345,8 +426,8 @@
         body: JSON.stringify(payload),
       });
       thinkingEl.remove();
-      appendMessage("assistant", res.reply);
-      speakIfEnabled(res.reply);
+      const msgEl = appendMessage("assistant", res.reply);
+      speakIfEnabled(res.reply, msgEl._speakBtn);
     } catch (err) {
       thinkingEl.remove();
       appendMessage("system-note", `⚠️ ${err.message}`);
@@ -400,8 +481,8 @@
             });
             noteEl.remove();
             appendMessage("user", `🎙️ ${res.transcript}`);
-            appendMessage("assistant", res.reply);
-            speakIfEnabled(res.reply);
+            const msgEl = appendMessage("assistant", res.reply);
+            speakIfEnabled(res.reply, msgEl._speakBtn);
           } catch (err) {
             noteEl.remove();
             appendMessage("system-note", `⚠️ ${err.message}`);
@@ -453,7 +534,42 @@
     }
   });
 
-  // Control del Portátil y Multimedia (1 toque + resultado en vivo + confirmación en energía)
+  // Control del Portátil y Multimedia (1 toque anti-lag + resultado en vivo + confirmación en energía)
+  async function sendLaptopAction(payload, isPower = false) {
+    if (laptopActionBusy) return;
+    laptopActionBusy = true;
+    if (deskLiveResult) {
+      deskLiveResult.hidden = false;
+      deskLiveResult.textContent = "⚡ Ejecutando en LILA Desk...";
+    }
+    try {
+      const res = await apiFetch("/api/v1/actions/laptop", {
+        method: "POST",
+        body: JSON.stringify({ ...payload, confirmed: isPower }),
+      });
+      const liveMsg = res.result || res.message || "Listo.";
+      if (deskLiveResult) {
+        deskLiveResult.hidden = false;
+        deskLiveResult.textContent = `💻 ${liveMsg}`;
+      }
+      const mPct = String(liveMsg).match(/(\d{1,3})\s*%/);
+      if (mPct && $("vol-slider") && (payload.action === "vol_up" || payload.action === "vol_down" || payload.action === "set_volume")) {
+        const pct = Math.max(0, Math.min(100, parseInt(mPct[1], 10)));
+        $("vol-slider").value = String(pct);
+        $("vol-slider-val").textContent = `${pct}%`;
+      }
+      showToast(liveMsg, 3200);
+    } catch (err) {
+      if (deskLiveResult) {
+        deskLiveResult.hidden = false;
+        deskLiveResult.textContent = `⚠️ ${err.message}`;
+      }
+      showToast(err.message, 3200);
+    } finally {
+      laptopActionBusy = false;
+    }
+  }
+
   document.querySelectorAll("[data-laptop]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const action = btn.dataset.laptop;
@@ -462,30 +578,23 @@
         const labels = { shutdown: "APAGAR", restart: "REINICIAR", sleep: "SUSPENDER" };
         if (!confirm(`⚠️ ¿Confirma que desea ${labels[action] || action.toUpperCase()} su portátil remotamente?`)) return;
       }
-      if (deskLiveResult) {
-        deskLiveResult.hidden = false;
-        deskLiveResult.textContent = "⚡ Ejecutando en LILA Desk...";
-      }
-      try {
-        const res = await apiFetch("/api/v1/actions/laptop", {
-          method: "POST",
-          body: JSON.stringify({ action, confirmed: isPower }),
-        });
-        const liveMsg = res.result || res.message || "Listo.";
-        if (deskLiveResult) {
-          deskLiveResult.hidden = false;
-          deskLiveResult.textContent = `💻 ${liveMsg}`;
-        }
-        showToast(liveMsg, 3500);
-      } catch (err) {
-        if (deskLiveResult) {
-          deskLiveResult.hidden = false;
-          deskLiveResult.textContent = `⚠️ ${err.message}`;
-        }
-        showToast(err.message, 3500);
-      }
+      await sendLaptopAction({ action }, isPower);
     });
   });
+
+  // Deslizador de volumen exacto (envía 1 sola petición al soltar el dedo, 0 lag)
+  const volSlider = $("vol-slider");
+  const volSliderVal = $("vol-slider-val");
+  if (volSlider && volSliderVal) {
+    volSlider.addEventListener("input", () => {
+      volSliderVal.textContent = `${volSlider.value}%`;
+    });
+    volSlider.addEventListener("change", () => {
+      const lvl = Number(volSlider.value);
+      volSliderVal.textContent = `${lvl}%`;
+      sendLaptopAction({ action: "set_volume", level: lvl }, false);
+    });
+  }
 
   // Formularios rápidos (+ Movimiento y + Tarea) con 0 tokens de IA
   $("toggle-fin-form").addEventListener("click", () => {

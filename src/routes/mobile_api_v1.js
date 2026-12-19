@@ -391,15 +391,22 @@ function registerMobileApiV1Routes(app, deps) {
         resume_music: { command: "reanuda la música", power: false },
         next_track: { command: "siguiente canción", power: false },
         prev_track: { command: "canción anterior", power: false },
-        vol_up: { command: "sube el volumen", power: false },
-        vol_down: { command: "baja el volumen", power: false },
-        mute: { command: "silencia el volumen", power: false },
+        vol_up: { command: "__vol_up", power: false },
+        vol_down: { command: "__vol_down", power: false },
+        mute: { command: "__vol_mute", power: false },
         battery: { command: "revisa la batería y el estado del sistema", power: false },
         shutdown: { command: "apaga el equipo", power: true },
         restart: { command: "reinicia el equipo", power: true },
         sleep: { command: "suspende el equipo", power: true },
       };
-      const entry = actionMap[action];
+      let entry = actionMap[action];
+      if (action === "set_volume") {
+        const lvl = Math.max(0, Math.min(100, Math.round(Number(req.body?.level))));
+        if (Number.isNaN(lvl)) {
+          return res.status(400).json({ ok: false, error: "Nivel de volumen inválido (0-100)." });
+        }
+        entry = { command: `__vol_set:${lvl}`, power: false };
+      }
       if (!entry) {
         return res.status(400).json({ ok: false, error: "Acción de portátil no soportada." });
       }

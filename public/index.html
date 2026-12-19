@@ -122,9 +122,16 @@
             <button class="action-btn" data-laptop="prev_track">⏮️ Anterior</button>
             <button class="action-btn primary-soft" data-laptop="play_pause">⏯️ Play/Pausa</button>
             <button class="action-btn" data-laptop="next_track">⏭️ Siguiente</button>
-            <button class="action-btn" data-laptop="vol_down">🔉 -Vol</button>
+            <button class="action-btn" data-laptop="vol_down">🔉 -15%</button>
             <button class="action-btn" data-laptop="mute">🔇 Silencio</button>
-            <button class="action-btn" data-laptop="vol_up">🔊 +Vol</button>
+            <button class="action-btn" data-laptop="vol_up">🔊 +15%</button>
+          </div>
+          <div class="vol-slider-wrap">
+            <div class="vol-slider-head">
+              <span class="label">Volumen exacto del portátil</span>
+              <strong id="vol-slider-val">50%</strong>
+            </div>
+            <input id="vol-slider" type="range" min="0" max="100" step="5" value="50" />
           </div>
         </div>
 
