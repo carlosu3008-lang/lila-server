@@ -178,6 +178,7 @@ const lastSessionAssertByJid = new Map();
 const serverStartedAt = Date.now();
 let lastDeskSeenAt = 0;
 const deskSseClients = new Set();
+const pendingDeskResultWaiters = new Map();
 
 function pushCommandToDeskSse(cmdObj) {
   if (deskSseClients.size === 0) return false;
@@ -192,6 +193,72 @@ function pushCommandToDeskSse(cmdObj) {
     }
   }
   return delivered;
+}
+
+async function dispatchDeskCommandAndWait({ command, confirmed = false, source = "mobile_app", waitMs = 8500 }) {
+  const cmdText = String(command || "").trim();
+  if (!cmdText) return { ok: false, error: "Comando vacío." };
+  const deskSt = getDeskStatusInfo();
+  if (!deskSt.online) {
+    return {
+      ok: false,
+      error: `Su portátil (LILA Desk) aparece actualmente ${deskSt.label}.`,
+    };
+  }
+  const isPowerCmd = /\b(?:apag[ao]|reinici[ao]|suspend[eo]|shutdown|restart|reboot|sleep)\b/i.test(cmdText);
+  if (isPowerCmd && !confirmed) {
+    return { ok: false, requiresConfirmation: true, error: "Se requiere confirmación explícita para acciones de energía." };
+  }
+  const nowMs = Date.now();
+  const ttlMs = isPowerCmd ? 2 * 60 * 1000 : 15 * 60 * 1000;
+  const cmdId = `desk_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const cmdObj = {
+    id: cmdId,
+    command: cmdText,
+    confirmed: Boolean(confirmed),
+    source,
+    createdAt: new Date(nowMs).toISOString(),
+    expiresAt: nowMs + ttlMs,
+  };
+
+  let waitPromise = null;
+  if (waitMs > 0) {
+    waitPromise = new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingDeskResultWaiters.delete(cmdId);
+        resolve(null);
+      }, waitMs);
+      pendingDeskResultWaiters.set(cmdId, { resolve, timer });
+    });
+  }
+
+  const deliveredNow = pushCommandToDeskSse(cmdObj);
+  if (!deliveredNow) {
+    pendingDeskCommands.push(cmdObj);
+    if (pendingDeskCommands.length > 20) pendingDeskCommands.shift();
+  }
+
+  if (waitPromise && deliveredNow) {
+    const liveResult = await waitPromise;
+    if (liveResult !== null) {
+      return { ok: true, delivered: true, realtime: true, result: String(liveResult), message: String(liveResult) };
+    }
+  } else if (waitPromise) {
+    const w = pendingDeskResultWaiters.get(cmdId);
+    if (w) {
+      clearTimeout(w.timer);
+      pendingDeskResultWaiters.delete(cmdId);
+    }
+  }
+
+  return {
+    ok: true,
+    delivered: deliveredNow,
+    realtime: deliveredNow,
+    message: deliveredNow
+      ? `Orden enviada al portátil: "${cmdText}".`
+      : `Orden encolada para el portátil: "${cmdText}".`,
+  };
 }
 
 function getDeskStatusInfo() {
@@ -5420,14 +5487,27 @@ app.post("/sync", requireAuth, (req, res) => {
 
 app.post("/desk-command-result", requireAuth, async (req, res) => {
   try {
-    const { command, result } = req.body || {};
-    const notifyJid = getOwnerNotificationJid();
-    const reportText = `💻 *Reporte de LILA Desk (Portátil):*\n• *Orden:* "${command || "Comando remoto"}"\n• *Resultado:* ${result || "Ejecutado exitosamente."}`;
-    if (notifyJid && connectionStatus === "connected" && sock) {
-      await safeSendMessage(notifyJid, { text: reportText });
+    const { id, command, result, source } = req.body || {};
+    const cleanResult = String(result || "Ejecutado exitosamente.").trim();
+
+    // Si la orden vino de la App Móvil y hay una petición esperando el resultado en vivo, resolverla al instante
+    if (id && pendingDeskResultWaiters.has(id)) {
+      const waiter = pendingDeskResultWaiters.get(id);
+      clearTimeout(waiter.timer);
+      pendingDeskResultWaiters.delete(id);
+      waiter.resolve(cleanResult);
     }
-    if (cloudState.telegramChatId) {
-      await sendTelegramMessage(cloudState.telegramChatId, reportText);
+
+    // Solo notificar por WhatsApp/Telegram si la orden NO salió de la App Móvil (evita spam y eco)
+    if (source !== "mobile_app") {
+      const notifyJid = getOwnerNotificationJid();
+      const reportText = `💻 *Reporte de LILA Desk (Portátil):*\n• *Orden:* "${command || "Comando remoto"}"\n• *Resultado:* ${cleanResult}`;
+      if (notifyJid && connectionStatus === "connected" && sock) {
+        await safeSendMessage(notifyJid, { text: reportText });
+      }
+      if (cloudState.telegramChatId) {
+        await sendTelegramMessage(cloudState.telegramChatId, reportText);
+      }
     }
     res.json({ ok: true });
   } catch (e) {
@@ -5695,6 +5775,7 @@ registerMobileApiV1Routes(app, {
   getColombiaNowParts,
   askLilaCloudAI,
   executeCloudToolCall,
+  dispatchDeskCommandAndWait,
 });
 
 const PUBLIC_PWA_DIR = path.join(__dirname, "public");

@@ -18,9 +18,11 @@
   const secretInput = $("secret-input");
   const loginError = $("login-error");
   const headerStatus = $("header-status");
+  const clearChatBtn = $("clear-chat-btn");
   const ttsToggle = $("tts-toggle");
   const refreshBtn = $("refresh-btn");
   const logoutBtn = $("logout-btn");
+  const deskLiveResult = $("desk-live-result");
   const chatMessages = $("chat-messages");
   const chatForm = $("chat-form");
   const chatInput = $("chat-input");
@@ -266,6 +268,18 @@
     loginScreen.hidden = false;
   });
 
+  clearChatBtn.addEventListener("click", async () => {
+    if (!confirm("¿Limpiar el historial de este chat? (Sus recuerdos, agenda y finanzas no se borran).")) return;
+    try {
+      await apiFetch("/api/v1/chat/history", { method: "DELETE" });
+      chatMessages.innerHTML = "";
+      appendMessage("assistant", "Chat limpio, Señor Carlos. ¿En qué le ayudo ahora?");
+      showToast("Historial del chat limpiado 🧹", 2000);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
   ttsToggle.addEventListener("click", () => {
     ttsEnabled = !ttsEnabled;
     localStorage.setItem(TTS_KEY, ttsEnabled ? "1" : "0");
@@ -439,25 +453,86 @@
     }
   });
 
-  // Control del Portátil (1 toque + confirmación obligatoria en energía)
+  // Control del Portátil y Multimedia (1 toque + resultado en vivo + confirmación en energía)
   document.querySelectorAll("[data-laptop]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const action = btn.dataset.laptop;
       const isPower = btn.dataset.power === "true";
       if (isPower) {
-        const label = action === "shutdown" ? "APAGAR" : "REINICIAR";
-        if (!confirm(`⚠️ ¿Confirma que desea ${label} su portátil remotamente?`)) return;
+        const labels = { shutdown: "APAGAR", restart: "REINICIAR", sleep: "SUSPENDER" };
+        if (!confirm(`⚠️ ¿Confirma que desea ${labels[action] || action.toUpperCase()} su portátil remotamente?`)) return;
+      }
+      if (deskLiveResult) {
+        deskLiveResult.hidden = false;
+        deskLiveResult.textContent = "⚡ Ejecutando en LILA Desk...";
       }
       try {
         const res = await apiFetch("/api/v1/actions/laptop", {
           method: "POST",
           body: JSON.stringify({ action, confirmed: isPower }),
         });
-        showToast(res.message || "Orden enviada al portátil", 3500);
+        const liveMsg = res.result || res.message || "Listo.";
+        if (deskLiveResult) {
+          deskLiveResult.hidden = false;
+          deskLiveResult.textContent = `💻 ${liveMsg}`;
+        }
+        showToast(liveMsg, 3500);
       } catch (err) {
+        if (deskLiveResult) {
+          deskLiveResult.hidden = false;
+          deskLiveResult.textContent = `⚠️ ${err.message}`;
+        }
         showToast(err.message, 3500);
       }
     });
+  });
+
+  // Formularios rápidos (+ Movimiento y + Tarea) con 0 tokens de IA
+  $("toggle-fin-form").addEventListener("click", () => {
+    $("quick-fin-form").hidden = !$("quick-fin-form").hidden;
+  });
+  $("quick-fin-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const amount = Number($("qf-amount").value || 0);
+    const description = $("qf-desc").value.trim();
+    const type = $("qf-type").value;
+    if (!amount || !description) return;
+    try {
+      await apiFetch("/api/v1/actions/finance", {
+        method: "POST",
+        body: JSON.stringify({ amount, description, type }),
+      });
+      $("qf-amount").value = "";
+      $("qf-desc").value = "";
+      $("quick-fin-form").hidden = true;
+      showToast("Movimiento guardado ✅");
+      loadDashboard();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("toggle-task-form").addEventListener("click", () => {
+    $("quick-task-form").hidden = !$("quick-task-form").hidden;
+  });
+  $("quick-task-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const title = $("qt-title").value.trim();
+    const dueDate = $("qt-date").value;
+    if (!title || !dueDate) return;
+    try {
+      await apiFetch("/api/v1/actions/agenda", {
+        method: "POST",
+        body: JSON.stringify({ action: "create", title, dueDate }),
+      });
+      $("qt-title").value = "";
+      $("qt-date").value = "";
+      $("quick-task-form").hidden = true;
+      showToast("Tarea agregada ✅");
+      loadDashboard();
+    } catch (err) {
+      showToast(err.message);
+    }
   });
 
   // Diagnóstico / Reparación

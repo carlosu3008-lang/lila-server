@@ -39,6 +39,7 @@
         </div>
       </div>
       <div class="topbar-actions">
+        <button id="clear-chat-btn" class="icon-btn" title="Limpiar chat">🧹</button>
         <button id="tts-toggle" class="icon-btn" title="Activar/Silenciar voz">🔇</button>
         <button id="refresh-btn" class="icon-btn" title="Actualizar estado">↻</button>
         <button id="logout-btn" class="icon-btn" title="Cerrar sesión">⏻</button>
@@ -113,14 +114,30 @@
 
         <div class="card">
           <div class="card-header">
+            <h2>Control Multimedia</h2>
+            <span class="muted small">Tiempo real SSE</span>
+          </div>
+          <div id="desk-live-result" class="live-result-box" hidden></div>
+          <div class="media-grid">
+            <button class="action-btn" data-laptop="prev_track">⏮️ Anterior</button>
+            <button class="action-btn primary-soft" data-laptop="play_pause">⏯️ Play/Pausa</button>
+            <button class="action-btn" data-laptop="next_track">⏭️ Siguiente</button>
+            <button class="action-btn" data-laptop="vol_down">🔉 -Vol</button>
+            <button class="action-btn" data-laptop="mute">🔇 Silencio</button>
+            <button class="action-btn" data-laptop="vol_up">🔊 +Vol</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
             <h2>Control del Portátil</h2>
             <span class="muted small">LILA Desk</span>
           </div>
           <div class="action-grid">
             <button class="action-btn" data-laptop="lock">🔒 Bloquear</button>
             <button class="action-btn" data-laptop="screenshot">📸 Captura</button>
-            <button class="action-btn" data-laptop="pause_music">⏯️ Pausar música</button>
             <button class="action-btn" data-laptop="battery">🔋 Batería / CPU</button>
+            <button class="action-btn" data-laptop="sleep" data-power="true">🌙 Suspender</button>
             <button class="action-btn danger" data-laptop="shutdown" data-power="true">⏻ Apagar PC</button>
             <button class="action-btn danger" data-laptop="restart" data-power="true">🔄 Reiniciar PC</button>
           </div>
@@ -143,8 +160,24 @@
         <div class="card">
           <div class="card-header">
             <h2>Finanzas del Mes</h2>
-            <span id="fin-month" class="badge">--</span>
+            <div class="row-inline">
+              <span id="fin-month" class="badge">--</span>
+              <button id="toggle-fin-form" class="mini-action">+ Movimiento</button>
+            </div>
           </div>
+          <form id="quick-fin-form" class="quick-form" hidden>
+            <div class="row-gap">
+              <input id="qf-amount" type="number" min="1" placeholder="Monto COP (ej. 15000)" required />
+              <select id="qf-type">
+                <option value="expense">Gasto</option>
+                <option value="income">Ingreso</option>
+              </select>
+            </div>
+            <div class="row-gap">
+              <input id="qf-desc" type="text" placeholder="Concepto (ej. Almuerzo)" required />
+              <button type="submit" class="btn-primary compact-btn">Guardar</button>
+            </div>
+          </form>
           <div class="fin-grid">
             <div class="fin-box">
               <span class="label">Ingresos</span>
@@ -165,8 +198,18 @@
         <div class="card">
           <div class="card-header">
             <h2>Agenda Pendiente</h2>
-            <span id="agenda-count" class="badge">0</span>
+            <div class="row-inline">
+              <span id="agenda-count" class="badge">0</span>
+              <button id="toggle-task-form" class="mini-action">+ Tarea</button>
+            </div>
           </div>
+          <form id="quick-task-form" class="quick-form" hidden>
+            <input id="qt-title" type="text" placeholder="Nombre de la tarea o compromiso" required />
+            <div class="row-gap">
+              <input id="qt-date" type="date" required />
+              <button type="submit" class="btn-primary compact-btn">Agregar</button>
+            </div>
+          </form>
           <div id="agenda-list" class="list-stack">
             <p class="muted">Sin tareas pendientes.</p>
           </div>

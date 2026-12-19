@@ -103,6 +103,7 @@ function registerMobileApiV1Routes(app, deps) {
     getColombiaNowParts,
     askLilaCloudAI,
     executeCloudToolCall,
+    dispatchDeskCommandAndWait,
   } = deps;
 
   function checkAuth(req, res) {
@@ -385,8 +386,14 @@ function registerMobileApiV1Routes(app, deps) {
       const actionMap = {
         lock: { command: "bloquea el equipo", power: false },
         screenshot: { command: "toma una captura de pantalla", power: false },
+        play_pause: { command: "pausa o reanuda la música", power: false },
         pause_music: { command: "pausa la música", power: false },
         resume_music: { command: "reanuda la música", power: false },
+        next_track: { command: "siguiente canción", power: false },
+        prev_track: { command: "canción anterior", power: false },
+        vol_up: { command: "sube el volumen", power: false },
+        vol_down: { command: "baja el volumen", power: false },
+        mute: { command: "silencia el volumen", power: false },
         battery: { command: "revisa la batería y el estado del sistema", power: false },
         shutdown: { command: "apaga el equipo", power: true },
         restart: { command: "reinicia el equipo", power: true },
@@ -403,11 +410,37 @@ function registerMobileApiV1Routes(app, deps) {
           error: "Las acciones de energía requieren confirmación explícita (confirmed: true).",
         });
       }
+      if (typeof dispatchDeskCommandAndWait === "function") {
+        const out = await dispatchDeskCommandAndWait({
+          command: entry.command,
+          confirmed: entry.power ? true : false,
+          source: "mobile_app",
+          waitMs: 8500,
+        });
+        if (!out.ok) return res.status(400).json(out);
+        return res.json({ ok: true, action, result: out.result || out.message, message: out.message });
+      }
       const message = await executeCloudToolCall("execute_on_laptop", {
         command: entry.command,
         confirmed: entry.power ? true : false,
       });
-      return res.json({ ok: true, action, message });
+      return res.json({ ok: true, action, result: message, message });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post("/api/v1/actions/finance", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const amount = Number(req.body?.amount || 0);
+      const description = String(req.body?.description || "").trim();
+      const type = String(req.body?.type || "expense").trim().toLowerCase() === "income" ? "income" : "expense";
+      if (!amount || amount <= 0 || !description) {
+        return res.status(400).json({ ok: false, error: "Indique un monto válido y una descripción." });
+      }
+      const message = await executeCloudToolCall("record_finance_transaction", { amount, description, type });
+      return res.json({ ok: true, amount, description, type, message });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
     }
