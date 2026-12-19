@@ -23,6 +23,9 @@ const {
   buildGroqTools,
   buildNext14DaysCalendar,
   evaluateUnifiedBusyModeGuard,
+  evaluateUnifiedLaptopGuard,
+  deduplicateActiveSchedules,
+  normalizeForMatch,
 } = require("./src/services/ai_helpers");
 const { extractCleanEmailBody } = require("./src/services/email_parser");
 const { registerUnifiedApiRoutes } = require("./src/routes/unified_api");
@@ -1950,11 +1953,14 @@ const CLOUD_TOOLS_DECLARATIONS = [
   {
     name: "pause_or_cancel_routine",
     description:
-      "Salta el envío de una rutina SOLO POR HOY (skipTodayOnly: true, ej. 'no le escribas hoy a mi mamá'), pausa hasta cierta fecha (pauseUntil: 'YYYY-MM-DD') o cancela definitivamente la rutina.",
+      "Salta el envío de una rutina SOLO POR HOY (skipTodayOnly: true), pausa hasta cierta fecha (pauseUntil: 'YYYY-MM-DD'), elimina duplicados dejando solo una (deduplicateOnly: true) o cancela definitivamente rutinas por ID, contacto o palabra clave del mensaje (ej. 'spotify').",
     parameters: {
       type: "OBJECT",
       properties: {
-        target: { type: "STRING", description: "Contacto o parentesco (ej. 'mamá', 'Paula', 'Pechy') o ID de la rutina." },
+        target: { type: "STRING", description: "Contacto o parentesco (ej. 'mamá', 'Paula'), ID de rutina o palabra clave del mensaje (ej. 'spotify')." },
+        routineId: { type: "STRING", description: "ID exacto (o varios IDs separados por coma) obtenidos con get_scheduled_routines." },
+        messageKeyword: { type: "STRING", description: "Palabra clave dentro del texto del recordatorio/rutina (ej. 'spotify', 'pago')." },
+        deduplicateOnly: { type: "BOOLEAN", description: "true si el usuario pidió borrar SOLO las rutinas duplicadas/repetidas dejando una activa." },
         skipTodayOnly: { type: "BOOLEAN", description: "true si pidió NO escribirle hoy ('no le escribas hoy a mi mamá') pero mantener la rutina para los días siguientes." },
         pauseUntil: { type: "STRING", description: "Fecha opcional 'YYYY-MM-DD' hasta la cual pausar." },
       },
@@ -2452,6 +2458,14 @@ async function runSelfDiagnosticAndRepair(applyFix = false) {
       }
     }
   }
+  // 2.5 Detectar y limpiar rutinas activas duplicadas
+  const dupCheck = deduplicateActiveSchedules(schedules, "", !applyFix);
+  if (dupCheck.removedCount > 0) {
+    issues.push(`Se detectaron ${dupCheck.removedCount} rutina(s) activa(s) duplicada(s) (${dupCheck.removedIds.join(", ")}).`);
+    if (applyFix) {
+      fixesApplied.push(`Eliminadas ${dupCheck.removedCount} rutina(s) duplicada(s), conservando 1 copia activa.`);
+    }
+  }
   if (applyFix && fixesApplied.length > 0) {
     await saveSchedules(true);
   }
@@ -2782,7 +2796,7 @@ async function executeCloudToolCall(name, args) {
       }
       const lines = activeList.map(
         (s) =>
-          `- Para: *${s.contactName || s.target}* | Hora: *${s.time}* (${
+          `- [ID: ${s.id || "sin-id"}] Para: *${s.contactName || s.target}* | Hora: *${s.time}* (${
             s.recurring ? "Todos los días" : s.specificDate || "Una vez"
           }) | Instrucción: "${s.message}"${
             s.nextRunExtraNote ? ` | ✨ Nota extra próximo envío: "${s.nextRunExtraNote}"` : ""
@@ -2864,24 +2878,68 @@ async function executeCloudToolCall(name, args) {
     }
     case "pause_or_cancel_routine": {
       const rawFilter = String(args?.target || "").trim();
-      const filter = rawFilter.toLowerCase();
-      const resolved = rawFilter ? resolveContactTarget(rawFilter) : { ok: false };
-      const resolvedJid = resolved.ok ? resolved.jid : null;
+      const rawKeyword = String(args?.messageKeyword || "").trim();
+      const rawRoutineIds = String(args?.routineId || "")
+        .split(/[\s,;]+/)
+        .map((x) => x.trim().toLowerCase())
+        .filter(Boolean);
+      const deduplicateOnly = Boolean(args?.deduplicateOnly);
       const pauseUntil = args?.pauseUntil ? String(args.pauseUntil).trim() : null;
       const skipTodayOnly = Boolean(args?.skipTodayOnly);
       const { dateStr: todayStr } = getColombiaNowParts();
 
+      // Modo deduplicación segura: conserva 1 rutina activa y desactiva las repetidas
+      if (deduplicateOnly) {
+        const kw = rawKeyword || rawFilter;
+        const dupRes = deduplicateActiveSchedules(schedules, kw, false);
+        if (dupRes.removedCount > 0) {
+          await saveSchedules(true);
+          return `Listo, Señor Carlos. Se eliminaron ${dupRes.removedCount} rutina(s) duplicada(s) (IDs: ${dupRes.removedIds.join(
+            ", "
+          )}) y se conservó 1 copia activa.`;
+        }
+        return kw
+          ? `No encontré rutinas duplicadas activas relacionadas con '${kw}'.`
+          : "No encontré rutinas duplicadas activas en este momento.";
+      }
+
+      const filterNorm = normalizeForMatch(rawFilter);
+      const keywordNorm = normalizeForMatch(rawKeyword);
+      const resolved = rawFilter ? resolveContactTarget(rawFilter) : { ok: false };
+      const resolvedJid = resolved.ok ? resolved.jid : null;
+
       let count = 0;
-      const matchedNames = [];
+      const matchedLabels = [];
       for (const s of schedules) {
         if (!s.active) continue;
-        const sTarget = String(s.target || "").toLowerCase();
-        const sName = String(s.contactName || "").toLowerCase();
-        const matches =
-          !filter ||
-          sTarget.includes(filter) ||
-          sName.includes(filter) ||
-          (resolvedJid && (sTarget.includes(resolvedJid.split("@")[0]) || toWhatsAppJid(s.target) === resolvedJid));
+        const sId = String(s.id || "").trim().toLowerCase();
+        const sTarget = normalizeForMatch(s.target || "");
+        const sName = normalizeForMatch(s.contactName || "");
+        const sMsg = normalizeForMatch(s.message || "");
+
+        let matches = false;
+        if (rawRoutineIds.length > 0) {
+          matches = rawRoutineIds.includes(sId);
+        } else if (keywordNorm) {
+          matches = sMsg.includes(keywordNorm) || sName.includes(keywordNorm);
+          if (matches && filterNorm && filterNorm !== keywordNorm) {
+            const targetMatch =
+              sTarget.includes(filterNorm) ||
+              sName.includes(filterNorm) ||
+              sMsg.includes(filterNorm) ||
+              (resolvedJid && (sTarget.includes(resolvedJid.split("@")[0]) || toWhatsAppJid(s.target) === resolvedJid));
+            matches = targetMatch;
+          }
+        } else if (!filterNorm) {
+          matches = true;
+        } else {
+          matches =
+            sId === filterNorm ||
+            sTarget.includes(filterNorm) ||
+            sName.includes(filterNorm) ||
+            sMsg.includes(filterNorm) ||
+            (resolvedJid && (sTarget.includes(resolvedJid.split("@")[0]) || toWhatsAppJid(s.target) === resolvedJid));
+        }
 
         if (matches) {
           if (skipTodayOnly) {
@@ -2891,20 +2949,20 @@ async function executeCloudToolCall(name, args) {
           } else {
             s.active = false;
           }
-          matchedNames.push(s.contactName || s.target);
+          matchedLabels.push(`${s.contactName || s.target} [ID: ${s.id || "?"}]`);
           count++;
         }
       }
-      saveSchedules();
+      await saveSchedules(true);
       if (count === 0) {
-        return `No encontré ninguna rutina activa que coincida con '${rawFilter || "ese contacto"}'.`;
+        return `No encontré ninguna rutina activa que coincida con '${rawRoutineIds.join(", ") || rawKeyword || rawFilter || "ese criterio"}'.`;
       }
       if (skipTodayOnly) {
-        return `Entendido, Señor Carlos. Hoy (${todayStr}) no se enviará la rutina programada para ${matchedNames.join(", ")}; mañana continuará normalmente.`;
+        return `Entendido, Señor Carlos. Hoy (${todayStr}) no se enviará la rutina programada para ${matchedLabels.join(", ")}; mañana continuará normalmente.`;
       }
       return pauseUntil
-        ? `Se pausó la rutina de ${matchedNames.join(", ")} hasta el ${pauseUntil}.`
-        : `Se canceló definitivamente la rutina de ${matchedNames.join(", ")}.`;
+        ? `Se pausó ${count} rutina(s) (${matchedLabels.join(", ")}) hasta el ${pauseUntil}.`
+        : `Se canceló definitivamente ${count} rutina(s): ${matchedLabels.join(", ")}.`;
     }
     case "add_note_to_next_routine": {
       const rawTarget = String(args?.target || "mamá").trim();
@@ -3252,13 +3310,24 @@ async function callGroqWithToolsFallback(systemPrompt, history, userPrompt, enab
           continue;
         }
 
-        // Guardia anti-alucinación unificada (también protege a Groq para Modo No Molestar)
+        // Guardias anti-alucinación unificadas (Modo No Molestar + Órdenes al portátil también en Groq)
         if (enableTools) {
           const busyGuard = evaluateUnifiedBusyModeGuard(userPrompt, stepText, calledTools);
           if (busyGuard) {
             calledTools.add("set_busy_mode");
             const busyRes = await executeCloudToolCall("set_busy_mode", busyGuard.args);
             return { ok: true, text: stepText || busyRes, model: `groq:${modelName}` };
+          }
+          const laptopGuard = evaluateUnifiedLaptopGuard(userPrompt, stepText, calledTools);
+          if (laptopGuard?.autoExecute) {
+            calledTools.add("execute_on_laptop");
+            const deskRes = await executeCloudToolCall("execute_on_laptop", laptopGuard.autoExecute.args);
+            return { ok: true, text: stepText || deskRes, model: `groq:${modelName}` };
+          }
+          if (laptopGuard?.needsRetry && step < 3) {
+            messages.push({ role: "assistant", content: stepText });
+            messages.push({ role: "user", content: laptopGuard.hint });
+            continue;
           }
         }
 
@@ -3536,25 +3605,26 @@ async function callGeminiWithFallback(
           continue;
         }
 
-        // Guardia anti-alucinación: si la IA afirma haber enviado una orden al portátil sin invocar execute_on_laptop
-        const claimedLaptopSent =
-          /(orden.*(?:enviada|encolada).*port[aá]til|he\s+enviado.*(?:port[aá]til|computador|pc|desk)|ya\s+mand[eé].*port[aá]til)/i.test(
-            stepText
-          );
-        if (enableTools && claimedLaptopSent && !calledTools.has("execute_on_laptop")) {
-          currentContents = [
-            ...currentContents,
-            { role: "model", parts: [{ text: stepText }] },
-            {
-              role: "user",
-              parts: [
-                {
-                  text: `[SISTEMA: Afirmaste haber enviado una orden al portátil pero aún NO has invocado 'execute_on_laptop'. Invoca 'execute_on_laptop' AHORA MISMO con el comando exacto.]`,
-                },
-              ],
-            },
-          ];
-          continue;
+        // Guardia anti-alucinación unificada: órdenes al portátil (execute_on_laptop)
+        if (enableTools) {
+          const laptopGuard = evaluateUnifiedLaptopGuard(userPromptText, stepText, calledTools);
+          if (laptopGuard?.autoExecute) {
+            calledTools.add("execute_on_laptop");
+            const deskRes = await executeCloudToolCall("execute_on_laptop", laptopGuard.autoExecute.args);
+            lastToolResultsSummary = deskRes;
+            return { ok: true, text: stepText || deskRes };
+          }
+          if (laptopGuard?.needsRetry) {
+            currentContents = [
+              ...currentContents,
+              { role: "model", parts: [{ text: stepText }] },
+              {
+                role: "user",
+                parts: [{ text: laptopGuard.hint }],
+              },
+            ];
+            continue;
+          }
         }
 
         if (stepText) return { ok: true, text: stepText };
