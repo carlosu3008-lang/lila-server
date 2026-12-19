@@ -29,6 +29,7 @@ const {
 } = require("./src/services/ai_helpers");
 const { extractCleanEmailBody } = require("./src/services/email_parser");
 const { registerUnifiedApiRoutes } = require("./src/routes/unified_api");
+const { registerMobileApiV1Routes } = require("./src/routes/mobile_api_v1");
 
 const app = express();
 app.use(express.json({ limit: "5mb" }));
@@ -5609,6 +5610,36 @@ registerUnifiedApiRoutes(app, {
   saveCloudState,
   executeCloudToolCall,
 });
+
+// Registrar API Móvil Oficial v1 (/api/v1/*) y servir LILA Mobile PWA en /app (Bloque 5)
+registerMobileApiV1Routes(app, {
+  secretKey: LILA_SECRET_KEY,
+  getGroqApiKey: () => GROQ_API_KEY,
+  getGeminiApiKey: () => GEMINI_API_KEY,
+  getMongo: () => ({ connected: isMongoConnected, db: mongoDb }),
+  getCloudState: () => cloudState,
+  getSchedules: () => schedules,
+  getChatHistoryMap: () => chatHistoryByJid,
+  getDeskStatusInfo,
+  getSystemStatus: () => {
+    const mem = getMemoryAndUptimeSummary();
+    return {
+      whatsappStatus: connectionStatus,
+      connectedNumber,
+      ramMb: mem.rssMb,
+      uptimeStr: mem.uptimeStr,
+    };
+  },
+  getColombiaNowParts,
+  askLilaCloudAI,
+  executeCloudToolCall,
+});
+
+const PUBLIC_PWA_DIR = path.join(__dirname, "public");
+if (fs.existsSync(PUBLIC_PWA_DIR)) {
+  app.use("/app", express.static(PUBLIC_PWA_DIR, { maxAge: "5m" }));
+  app.get("/app", (req, res) => res.redirect(301, "/app/"));
+}
 
 app.listen(PORT, async () => {
   console.log(`[LILA] 🚀 Servidor activo en puerto ${PORT}`);

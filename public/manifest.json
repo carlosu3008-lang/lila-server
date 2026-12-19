@@ -1,0 +1,19 @@
+{
+  "name": "LILA — Centro de Control Móvil",
+  "short_name": "LILA",
+  "description": "Asistente personal inteligente del Señor Carlos",
+  "start_url": "/app/",
+  "scope": "/app/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#090712",
+  "theme_color": "#090712",
+  "icons": [
+    {
+      "src": "/app/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

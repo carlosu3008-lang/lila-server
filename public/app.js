@@ -1,0 +1,542 @@
+(() => {
+  const STORAGE_KEY = "lila_mobile_secret_key";
+  const TTS_KEY = "lila_mobile_tts_enabled";
+
+  let secretKey = localStorage.getItem(STORAGE_KEY) || "";
+  let ttsEnabled = localStorage.getItem(TTS_KEY) === "1";
+  let pendingImage = null; // { base64, mime, name }
+  let mediaRecorder = null;
+  let audioChunks = [];
+  let isRecording = false;
+  let busySending = false;
+
+  const $ = (id) => document.getElementById(id);
+
+  const loginScreen = $("login-screen");
+  const appShell = $("app-shell");
+  const loginForm = $("login-form");
+  const secretInput = $("secret-input");
+  const loginError = $("login-error");
+  const headerStatus = $("header-status");
+  const ttsToggle = $("tts-toggle");
+  const refreshBtn = $("refresh-btn");
+  const logoutBtn = $("logout-btn");
+  const chatMessages = $("chat-messages");
+  const chatForm = $("chat-form");
+  const chatInput = $("chat-input");
+  const sendBtn = $("send-btn");
+  const micBtn = $("mic-btn");
+  const attachBtn = $("attach-btn");
+  const imageFileInput = $("image-file-input");
+  const imagePreviewBar = $("image-preview-bar");
+  const imagePreviewName = $("image-preview-name");
+  const imageClearBtn = $("image-clear-btn");
+  const toastEl = $("toast");
+
+  function showToast(msg, ms = 2800) {
+    toastEl.textContent = msg;
+    toastEl.hidden = false;
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => {
+      toastEl.hidden = true;
+    }, ms);
+  }
+
+  function formatCOP(num) {
+    const n = Math.round(Number(num || 0));
+    return "$" + n.toLocaleString("es-CO");
+  }
+
+  function speakIfEnabled(text) {
+    if (!ttsEnabled || !("speechSynthesis" in window)) return;
+    try {
+      window.speechSynthesis.cancel();
+      const clean = String(text || "").replace(/[*_`#]/g, "").slice(0, 600);
+      if (!clean) return;
+      const utt = new SpeechSynthesisUtterance(clean);
+      utt.lang = "es-CO";
+      utt.rate = 1.05;
+      window.speechSynthesis.speak(utt);
+    } catch (_) {}
+  }
+
+  function updateTtsIcon() {
+    ttsToggle.textContent = ttsEnabled ? "🔊" : "🔇";
+  }
+
+  async function apiFetch(path, options = {}) {
+    const headers = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${secretKey}`,
+      ...(options.headers || {}),
+    };
+    const res = await fetch(path, { ...options, headers });
+    const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+    if (res.status === 401) {
+      localStorage.removeItem(STORAGE_KEY);
+      secretKey = "";
+      appShell.hidden = true;
+      loginScreen.hidden = false;
+      throw new Error("Sesión expirada o clave inválida.");
+    }
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.error || `Error HTTP ${res.status}`);
+    }
+    return data;
+  }
+
+  function appendMessage(role, text) {
+    const div = document.createElement("div");
+    div.className = `msg ${role}`;
+    div.textContent = text;
+    chatMessages.appendChild(div);
+    chatMessages.scrollTop = chatMessages.scrollHeight;
+    return div;
+  }
+
+  async function loadChatHistory() {
+    try {
+      const data = await apiFetch("/api/v1/chat/history");
+      if (Array.isArray(data.messages) && data.messages.length > 0) {
+        chatMessages.innerHTML = "";
+        for (const m of data.messages) {
+          appendMessage(m.role === "assistant" ? "assistant" : "user", m.text);
+        }
+      }
+    } catch (_) {}
+  }
+
+  async function loadDashboard() {
+    headerStatus.textContent = "Actualizando...";
+    try {
+      const d = await apiFetch("/api/v1/dashboard");
+      const waOk = d.system?.whatsappStatus === "connected";
+      headerStatus.textContent = `${waOk ? "En línea" : "WhatsApp: " + (d.system?.whatsappStatus || "?")} · ${d.desk?.online ? "PC Encendido" : "PC Offline"}`;
+
+      $("sys-uptime").textContent = d.system?.uptimeStr || "--";
+      $("st-wa").textContent = waOk ? `Conectado ✅` : `${d.system?.whatsappStatus || "Offline"} ⚠️`;
+      $("st-wa").className = waOk ? "ok-text" : "warn-text";
+
+      $("st-mongo").textContent = d.system?.mongoConnected ? "Conectado ✅" : "Desconectado ⚠️";
+      $("st-mongo").className = d.system?.mongoConnected ? "ok-text" : "danger-text";
+
+      $("st-desk").textContent = d.desk?.online ? "En línea ✅" : "Desconectado";
+      $("st-desk").className = d.desk?.online ? "ok-text" : "muted";
+
+      $("st-ram").textContent = `${d.system?.ramMb || 0} / ${d.system?.ramLimitMb || 512} MB`;
+
+      // Modo No Molestar
+      const bm = d.busyMode || {};
+      const dndBadge = $("dnd-badge");
+      const dndDetail = $("dnd-detail");
+      const dndOffBtn = $("dnd-off-btn");
+      if (bm.active) {
+        dndBadge.textContent = bm.minutesRemaining ? `Activo (${bm.minutesRemaining} min)` : "Activo";
+        dndBadge.className = "badge active-badge";
+        dndDetail.textContent = `Motivo: "${bm.reason || "ocupado"}" · ${bm.handledCount || 0} chat(s) atendido(s).`;
+        dndOffBtn.hidden = false;
+      } else {
+        dndBadge.textContent = "Inactivo";
+        dndBadge.className = "badge";
+        dndDetail.textContent = "Atención normal sin filtro automático.";
+        dndOffBtn.hidden = true;
+      }
+
+      // Finanzas
+      const fin = d.finances || {};
+      $("fin-month").textContent = fin.month || "--";
+      $("fin-income").textContent = formatCOP(fin.income);
+      $("fin-expense").textContent = formatCOP(fin.expense);
+      $("fin-balance").textContent = formatCOP(fin.balance);
+      const finRecent = $("fin-recent");
+      finRecent.innerHTML = "";
+      if (Array.isArray(fin.recent) && fin.recent.length > 0) {
+        for (const item of fin.recent) {
+          const row = document.createElement("div");
+          row.className = "list-row";
+          const isInc = item.type === "income";
+          row.innerHTML = `
+            <div class="list-main">
+              <div class="list-title">${escapeHtml(item.description)}</div>
+              <div class="list-sub">${escapeHtml(item.dateStr || "")}</div>
+            </div>
+            <strong class="${isInc ? "pos" : "neg"}">${isInc ? "+" : "-"}${formatCOP(item.amount)}</strong>
+          `;
+          finRecent.appendChild(row);
+        }
+      } else {
+        finRecent.innerHTML = `<p class="muted">Sin movimientos registrados este mes.</p>`;
+      }
+
+      // Agenda
+      const agenda = Array.isArray(d.agenda) ? d.agenda : [];
+      $("agenda-count").textContent = String(agenda.length);
+      const agendaList = $("agenda-list");
+      agendaList.innerHTML = "";
+      if (agenda.length === 0) {
+        agendaList.innerHTML = `<p class="muted">Sin tareas pendientes.</p>`;
+      } else {
+        for (const t of agenda) {
+          const row = document.createElement("div");
+          row.className = "list-row";
+          row.innerHTML = `
+            <div class="list-main">
+              <div class="list-title">${escapeHtml(t.title)}</div>
+              <div class="list-sub">📅 ${escapeHtml(t.dueDate)} · ${escapeHtml(t.dueTime || "07:00")}</div>
+            </div>
+            <button class="mini-action" data-complete-task="${escapeHtml(t.id)}">✓ Listo</button>
+          `;
+          agendaList.appendChild(row);
+        }
+      }
+
+      // Rutinas
+      const routines = Array.isArray(d.routines) ? d.routines : [];
+      $("routines-count").textContent = String(routines.length);
+      const routinesList = $("routines-list");
+      routinesList.innerHTML = "";
+      if (routines.length === 0) {
+        routinesList.innerHTML = `<p class="muted">Sin rutinas activas.</p>`;
+      } else {
+        for (const r of routines) {
+          const row = document.createElement("div");
+          row.className = "list-row";
+          row.innerHTML = `
+            <div class="list-main">
+              <div class="list-title">${escapeHtml(r.contactName)} · ${escapeHtml(r.time)}</div>
+              <div class="list-sub">${escapeHtml(r.message)} (${r.recurring ? "Diario" : escapeHtml(r.specificDate || "Una vez")})</div>
+            </div>
+            <button class="mini-action" data-cancel-routine="${escapeHtml(r.id)}">Cancelar</button>
+          `;
+          routinesList.appendChild(row);
+        }
+      }
+    } catch (err) {
+      headerStatus.textContent = "Sin conexión";
+      showToast(err.message);
+    }
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  // Tabs
+  document.querySelectorAll(".nav-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.tab;
+      document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${target}`));
+      if (target !== "chat") loadDashboard();
+    });
+  });
+
+  // Login
+  loginForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    loginError.hidden = true;
+    secretKey = secretInput.value.trim();
+    if (!secretKey) return;
+    $("login-btn").disabled = true;
+    try {
+      await apiFetch("/api/v1/auth/verify", { method: "POST" });
+      localStorage.setItem(STORAGE_KEY, secretKey);
+      loginScreen.hidden = true;
+      appShell.hidden = false;
+      updateTtsIcon();
+      await Promise.all([loadChatHistory(), loadDashboard()]);
+    } catch (err) {
+      loginError.textContent = err.message;
+      loginError.hidden = false;
+    } finally {
+      $("login-btn").disabled = false;
+    }
+  });
+
+  logoutBtn.addEventListener("click", () => {
+    if (!confirm("¿Cerrar sesión en este dispositivo?")) return;
+    localStorage.removeItem(STORAGE_KEY);
+    secretKey = "";
+    secretInput.value = "";
+    appShell.hidden = true;
+    loginScreen.hidden = false;
+  });
+
+  ttsToggle.addEventListener("click", () => {
+    ttsEnabled = !ttsEnabled;
+    localStorage.setItem(TTS_KEY, ttsEnabled ? "1" : "0");
+    updateTtsIcon();
+    if (!ttsEnabled && "speechSynthesis" in window) window.speechSynthesis.cancel();
+    showToast(ttsEnabled ? "Voz activada 🔊" : "Voz silenciada 🔇", 1600);
+  });
+
+  refreshBtn.addEventListener("click", () => {
+    loadDashboard();
+    showToast("Estado actualizado", 1500);
+  });
+
+  // Imagen adjunta
+  attachBtn.addEventListener("click", () => imageFileInput.click());
+  imageFileInput.addEventListener("change", () => {
+    const file = imageFileInput.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      pendingImage = {
+        base64: String(reader.result || ""),
+        mime: file.type || "image/jpeg",
+        name: file.name || "imagen.jpg",
+      };
+      imagePreviewName.textContent = `📷 ${pendingImage.name}`;
+      imagePreviewBar.hidden = false;
+    };
+    reader.readAsDataURL(file);
+  });
+  imageClearBtn.addEventListener("click", () => {
+    pendingImage = null;
+    imageFileInput.value = "";
+    imagePreviewBar.hidden = true;
+  });
+
+  // Enviar mensaje texto/imagen
+  chatForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (busySending) return;
+    const text = chatInput.value.trim();
+    if (!text && !pendingImage) return;
+
+    busySending = true;
+    sendBtn.disabled = true;
+    const imgToSend = pendingImage;
+    chatInput.value = "";
+    pendingImage = null;
+    imageFileInput.value = "";
+    imagePreviewBar.hidden = true;
+
+    appendMessage("user", text || `📷 ${imgToSend.name}`);
+    const thinkingEl = appendMessage("system-note", "LILA está pensando...");
+
+    try {
+      const payload = { message: text };
+      if (imgToSend) {
+        payload.imageBase64 = imgToSend.base64;
+        payload.imageMime = imgToSend.mime;
+      }
+      const res = await apiFetch("/api/v1/chat", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      thinkingEl.remove();
+      appendMessage("assistant", res.reply);
+      speakIfEnabled(res.reply);
+    } catch (err) {
+      thinkingEl.remove();
+      appendMessage("system-note", `⚠️ ${err.message}`);
+    } finally {
+      busySending = false;
+      sendBtn.disabled = false;
+    }
+  });
+
+  // Micrófono (Groq Whisper)
+  micBtn.addEventListener("click", async () => {
+    if (busySending) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showToast("Su navegador no soporta grabación de audio.");
+      return;
+    }
+
+    if (isRecording && mediaRecorder) {
+      mediaRecorder.stop();
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "audio/mp4";
+      mediaRecorder = new MediaRecorder(stream, { mimeType });
+      audioChunks = [];
+      mediaRecorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) audioChunks.push(ev.data);
+      };
+      mediaRecorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        isRecording = false;
+        micBtn.classList.remove("recording");
+        micBtn.textContent = "🎤";
+
+        const blob = new Blob(audioChunks, { type: mimeType });
+        if (blob.size < 400) {
+          showToast("Audio muy corto, intente de nuevo.");
+          return;
+        }
+        const reader = new FileReader();
+        reader.onloadend = async () => {
+          busySending = true;
+          sendBtn.disabled = true;
+          const noteEl = appendMessage("system-note", "🎙️ Transcribiendo y procesando voz...");
+          try {
+            const res = await apiFetch("/api/v1/voice", {
+              method: "POST",
+              body: JSON.stringify({ audioBase64: String(reader.result || ""), mimeType }),
+            });
+            noteEl.remove();
+            appendMessage("user", `🎙️ ${res.transcript}`);
+            appendMessage("assistant", res.reply);
+            speakIfEnabled(res.reply);
+          } catch (err) {
+            noteEl.remove();
+            appendMessage("system-note", `⚠️ ${err.message}`);
+          } finally {
+            busySending = false;
+            sendBtn.disabled = false;
+          }
+        };
+        reader.readAsDataURL(blob);
+      };
+
+      mediaRecorder.start();
+      isRecording = true;
+      micBtn.classList.add("recording");
+      micBtn.textContent = "⏹️";
+      showToast("Grabando... toque ⏹️ para enviar", 2200);
+    } catch (err) {
+      showToast("Permiso de micrófono denegado.");
+    }
+  });
+
+  // Modo No Molestar (1 toque)
+  document.querySelectorAll("[data-dnd-min]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const mins = Number(btn.dataset.dndMin || 0);
+      try {
+        const res = await apiFetch("/api/v1/actions/busy-mode", {
+          method: "POST",
+          body: JSON.stringify({ active: true, reason: "activado desde LILA Mobile", durationMinutes: mins }),
+        });
+        showToast(mins > 0 ? `Modo No Molestar activo (${mins} min)` : "Modo No Molestar activo");
+        loadDashboard();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  });
+
+  $("dnd-off-btn").addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/v1/actions/busy-mode", {
+        method: "POST",
+        body: JSON.stringify({ active: false }),
+      });
+      showToast("Modo No Molestar desactivado");
+      loadDashboard();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  // Control del Portátil (1 toque + confirmación obligatoria en energía)
+  document.querySelectorAll("[data-laptop]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const action = btn.dataset.laptop;
+      const isPower = btn.dataset.power === "true";
+      if (isPower) {
+        const label = action === "shutdown" ? "APAGAR" : "REINICIAR";
+        if (!confirm(`⚠️ ¿Confirma que desea ${label} su portátil remotamente?`)) return;
+      }
+      try {
+        const res = await apiFetch("/api/v1/actions/laptop", {
+          method: "POST",
+          body: JSON.stringify({ action, confirmed: isPower }),
+        });
+        showToast(res.message || "Orden enviada al portátil", 3500);
+      } catch (err) {
+        showToast(err.message, 3500);
+      }
+    });
+  });
+
+  // Diagnóstico / Reparación
+  async function runDiag(applyFix) {
+    const out = $("diag-output");
+    out.hidden = false;
+    out.textContent = applyFix ? "Ejecutando autoreparación..." : "Ejecutando autodiagnóstico...";
+    try {
+      const res = await apiFetch("/api/v1/actions/diagnose", {
+        method: "POST",
+        body: JSON.stringify({ applyFix }),
+      });
+      out.textContent = res.report || "Completado.";
+      loadDashboard();
+    } catch (err) {
+      out.textContent = `Error: ${err.message}`;
+    }
+  }
+  $("diag-check-btn").addEventListener("click", () => runDiag(false));
+  $("diag-fix-btn").addEventListener("click", () => runDiag(true));
+
+  // Delegación para completar tarea / cancelar rutina
+  document.addEventListener("click", async (e) => {
+    const taskBtn = e.target.closest("[data-complete-task]");
+    if (taskBtn) {
+      const id = taskBtn.dataset.completeTask;
+      try {
+        await apiFetch("/api/v1/actions/agenda", {
+          method: "POST",
+          body: JSON.stringify({ action: "complete", taskQuery: id }),
+        });
+        showToast("Tarea completada ✅");
+        loadDashboard();
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
+
+    const routineBtn = e.target.closest("[data-cancel-routine]");
+    if (routineBtn) {
+      const id = routineBtn.dataset.cancelRoutine;
+      if (!confirm("¿Cancelar definitivamente esta rutina?")) return;
+      try {
+        await apiFetch("/api/v1/actions/routine", {
+          method: "POST",
+          body: JSON.stringify({ routineId: id }),
+        });
+        showToast("Rutina cancelada");
+        loadDashboard();
+      } catch (err) {
+        showToast(err.message);
+      }
+    }
+  });
+
+  // Registrar Service Worker para instalación PWA
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/app/sw.js").catch(() => {});
+  }
+
+  // Arranque automático si ya tiene clave guardada
+  async function boot() {
+    updateTtsIcon();
+    if (!secretKey) {
+      loginScreen.hidden = false;
+      appShell.hidden = true;
+      return;
+    }
+    try {
+      await apiFetch("/api/v1/auth/verify", { method: "POST" });
+      loginScreen.hidden = true;
+      appShell.hidden = false;
+      await Promise.all([loadChatHistory(), loadDashboard()]);
+    } catch (_) {
+      loginScreen.hidden = false;
+      appShell.hidden = true;
+    }
+  }
+
+  boot();
+})();

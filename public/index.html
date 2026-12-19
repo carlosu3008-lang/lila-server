@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#090712" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>LILA — Centro de Control</title>
+  <link rel="manifest" href="/app/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/app/icon.svg" />
+  <link rel="stylesheet" href="/app/styles.css" />
+</head>
+<body>
+  <!-- Pantalla de acceso seguro -->
+  <div id="login-screen" class="login-overlay">
+    <div class="login-card">
+      <div class="orb-logo">L</div>
+      <h1>L.I.L.A.</h1>
+      <p class="subtitle">Centro de Control Móvil</p>
+      <form id="login-form" autocomplete="off">
+        <label for="secret-input">Clave de acceso (LILA_SECRET_KEY)</label>
+        <input id="secret-input" type="password" placeholder="Ingrese su clave secreta..." required />
+        <button type="submit" id="login-btn" class="btn-primary">Conectar con LILA</button>
+        <p id="login-error" class="error-text" hidden></p>
+      </form>
+    </div>
+  </div>
+
+  <!-- Aplicación principal -->
+  <div id="app-shell" class="app-shell" hidden>
+    <!-- Cabecera -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="orb-mini">L</div>
+        <div>
+          <div class="brand-title">LILA</div>
+          <div id="header-status" class="brand-sub">Conectando...</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="tts-toggle" class="icon-btn" title="Activar/Silenciar voz">🔇</button>
+        <button id="refresh-btn" class="icon-btn" title="Actualizar estado">↻</button>
+        <button id="logout-btn" class="icon-btn" title="Cerrar sesión">⏻</button>
+      </div>
+    </header>
+
+    <!-- Contenido por pestañas -->
+    <main class="main-content">
+      <!-- PESTAÑA 1: CHAT Y VOZ -->
+      <section id="tab-chat" class="tab-panel active">
+        <div id="chat-messages" class="chat-messages">
+          <div class="msg assistant">
+            Bienvenido, Señor Carlos. Estoy conectada a su Cerebro Único. Puede escribirme, hablarme o enviarme una foto.
+          </div>
+        </div>
+
+        <div id="image-preview-bar" class="preview-bar" hidden>
+          <span id="image-preview-name">📷 Imagen adjunta</span>
+          <button id="image-clear-btn" class="mini-clear">✕</button>
+        </div>
+
+        <form id="chat-form" class="chat-input-bar">
+          <input id="image-file-input" type="file" accept="image/*" hidden />
+          <button type="button" id="attach-btn" class="icon-btn" title="Adjuntar imagen">📷</button>
+          <input id="chat-input" type="text" placeholder="Escriba una orden a LILA..." autocomplete="off" />
+          <button type="button" id="mic-btn" class="icon-btn mic-btn" title="Hablar con LILA">🎤</button>
+          <button type="submit" id="send-btn" class="send-btn" title="Enviar">➤</button>
+        </form>
+      </section>
+
+      <!-- PESTAÑA 2: CENTRO DE CONTROL -->
+      <section id="tab-control" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h2>Estado del Sistema</h2>
+            <span id="sys-uptime" class="badge">--</span>
+          </div>
+          <div class="status-grid">
+            <div class="status-item">
+              <span class="label">WhatsApp</span>
+              <strong id="st-wa">--</strong>
+            </div>
+            <div class="status-item">
+              <span class="label">MongoDB</span>
+              <strong id="st-mongo">--</strong>
+            </div>
+            <div class="status-item">
+              <span class="label">Portátil (Desk)</span>
+              <strong id="st-desk">--</strong>
+            </div>
+            <div class="status-item">
+              <span class="label">RAM Render</span>
+              <strong id="st-ram">--</strong>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Modo No Molestar</h2>
+            <span id="dnd-badge" class="badge">Inactivo</span>
+          </div>
+          <p id="dnd-detail" class="muted">Atención normal sin filtro automático.</p>
+          <div class="chip-row">
+            <button class="chip" data-dnd-min="30">30 min</button>
+            <button class="chip" data-dnd-min="60">1 hora</button>
+            <button class="chip" data-dnd-min="120">2 horas</button>
+            <button class="chip" data-dnd-min="0">Indefinido</button>
+          </div>
+          <button id="dnd-off-btn" class="btn-secondary full-width" hidden>Desactivar Modo No Molestar</button>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Control del Portátil</h2>
+            <span class="muted small">LILA Desk</span>
+          </div>
+          <div class="action-grid">
+            <button class="action-btn" data-laptop="lock">🔒 Bloquear</button>
+            <button class="action-btn" data-laptop="screenshot">📸 Captura</button>
+            <button class="action-btn" data-laptop="pause_music">⏯️ Pausar música</button>
+            <button class="action-btn" data-laptop="battery">🔋 Batería / CPU</button>
+            <button class="action-btn danger" data-laptop="shutdown" data-power="true">⏻ Apagar PC</button>
+            <button class="action-btn danger" data-laptop="restart" data-power="true">🔄 Reiniciar PC</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Mantenimiento Cloud</h2>
+          </div>
+          <div class="row-gap">
+            <button id="diag-check-btn" class="btn-secondary">🩺 Autodiagnóstico</button>
+            <button id="diag-fix-btn" class="btn-primary">🛠️ Autoreparar</button>
+          </div>
+          <pre id="diag-output" class="diag-box" hidden></pre>
+        </div>
+      </section>
+
+      <!-- PESTAÑA 3: AGENDA Y FINANZAS -->
+      <section id="tab-agenda" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h2>Finanzas del Mes</h2>
+            <span id="fin-month" class="badge">--</span>
+          </div>
+          <div class="fin-grid">
+            <div class="fin-box">
+              <span class="label">Ingresos</span>
+              <strong id="fin-income" class="pos">$0</strong>
+            </div>
+            <div class="fin-box">
+              <span class="label">Gastos</span>
+              <strong id="fin-expense" class="neg">$0</strong>
+            </div>
+            <div class="fin-box">
+              <span class="label">Balance</span>
+              <strong id="fin-balance">$0</strong>
+            </div>
+          </div>
+          <div id="fin-recent" class="list-stack"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Agenda Pendiente</h2>
+            <span id="agenda-count" class="badge">0</span>
+          </div>
+          <div id="agenda-list" class="list-stack">
+            <p class="muted">Sin tareas pendientes.</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Rutinas Activas</h2>
+            <span id="routines-count" class="badge">0</span>
+          </div>
+          <div id="routines-list" class="list-stack">
+            <p class="muted">Sin rutinas activas.</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Navegación inferior -->
+    <nav class="bottom-nav">
+      <button class="nav-btn active" data-tab="chat">
+        <span class="nav-icon">💬</span>
+        <span>Chat</span>
+      </button>
+      <button class="nav-btn" data-tab="control">
+        <span class="nav-icon">🎛️</span>
+        <span>Control</span>
+      </button>
+      <button class="nav-btn" data-tab="agenda">
+        <span class="nav-icon">📅</span>
+        <span>Agenda</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Toast de notificación -->
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="/app/app.js"></script>
+</body>
+</html>

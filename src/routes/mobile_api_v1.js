@@ -1,0 +1,428 @@
+/**
+ * API Móvil Oficial v1 (/api/v1/*) para LILA Mobile PWA (Bloque 5) y APK Flutter (Bloque 6).
+ * - Autenticación Bearer / x-lila-key con LILA_SECRET_KEY.
+ * - Cero dependencias npm adicionales (usa fetch/FormData/Blob nativos de Node 20).
+ * - Hilo conversacional propio ("mobile_app") compartiendo el 100 % del Cerebro Único MongoDB.
+ */
+
+const MOBILE_JID = "mobile_app";
+
+function extractBearerOrKey(req) {
+  const auth = String(req.headers["authorization"] || "").trim();
+  if (/^Bearer\s+/i.test(auth)) {
+    return auth.replace(/^Bearer\s+/i, "").trim();
+  }
+  return String(req.headers["x-lila-key"] || req.query?.key || "").trim();
+}
+
+async function transcribeBase64Audio({ audioBase64, mimeType, groqApiKey, geminiApiKey }) {
+  const cleanB64 = String(audioBase64 || "").replace(/^data:[^;]+;base64,/, "").trim();
+  if (!cleanB64) throw new Error("Audio vacío.");
+  const audioBuffer = Buffer.from(cleanB64, "base64");
+  if (audioBuffer.length < 200) throw new Error("Audio demasiado corto.");
+  if (audioBuffer.length > 4 * 1024 * 1024) throw new Error("Audio demasiado grande (máx. 4 MB).");
+
+  const safeMime = String(mimeType || "audio/webm").split(";")[0].trim() || "audio/webm";
+  const ext = safeMime.includes("mp4") || safeMime.includes("m4a")
+    ? "m4a"
+    : safeMime.includes("ogg")
+    ? "ogg"
+    : safeMime.includes("wav")
+    ? "wav"
+    : "webm";
+
+  // 1. Groq Whisper (ultrarrápido)
+  if (groqApiKey && typeof FormData !== "undefined" && typeof Blob !== "undefined") {
+    try {
+      const form = new FormData();
+      form.append("file", new Blob([audioBuffer], { type: safeMime }), `mobile_voice.${ext}`);
+      form.append("model", "whisper-large-v3-turbo");
+      form.append("language", "es");
+      form.append("response_format", "json");
+
+      const res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${groqApiKey}` },
+        body: form,
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const text = String(data?.text || "").trim();
+        if (text) return { text, provider: "groq-whisper" };
+      }
+    } catch (_) {}
+  }
+
+  // 2. Respaldo Gemini 2.5 Flash multimodal
+  if (geminiApiKey) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
+      geminiApiKey
+    )}`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { inlineData: { mimeType: safeMime, data: cleanB64 } },
+              {
+                text: "Transcribe exactamente lo que se dice en este audio en español. Devuelve ÚNICAMENTE el texto transcrito, sin comillas ni explicaciones.",
+              },
+            ],
+          },
+        ],
+        generationConfig: { temperature: 0.1, maxOutputTokens: 300 },
+      }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const text = (data?.candidates?.[0]?.content?.parts || [])
+        .map((p) => p.text || "")
+        .join(" ")
+        .trim();
+      if (text) return { text, provider: "gemini-2.5-flash" };
+    }
+  }
+
+  throw new Error("No se pudo transcribir el audio. Verifique su conexión o intente hablar más cerca del micrófono.");
+}
+
+function registerMobileApiV1Routes(app, deps) {
+  const {
+    secretKey,
+    getGroqApiKey,
+    getGeminiApiKey,
+    getMongo,
+    getCloudState,
+    getSchedules,
+    getChatHistoryMap,
+    getDeskStatusInfo,
+    getSystemStatus,
+    getColombiaNowParts,
+    askLilaCloudAI,
+    executeCloudToolCall,
+  } = deps;
+
+  function checkAuth(req, res) {
+    const key = extractBearerOrKey(req);
+    if (secretKey && key !== secretKey) {
+      res.status(401).json({ ok: false, error: "Clave de acceso inválida o ausente." });
+      return false;
+    }
+    return true;
+  }
+
+  // CORS ligero solo para /api/v1/* (preparado también para Flutter Web / pruebas locales)
+  app.use("/api/v1", (req, res, next) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, x-lila-key");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+    if (req.method === "OPTIONS") return res.sendStatus(204);
+    return next();
+  });
+
+  // 1. Verificación de clave (Login único en PWA / Flutter)
+  app.post("/api/v1/auth/verify", (req, res) => {
+    if (!checkAuth(req, res)) return;
+    return res.json({ ok: true, message: "Acceso concedido, Señor Carlos." });
+  });
+
+  // 2. Dashboard unificado en 1 sola petición (cuida ancho de banda de Render)
+  app.get("/api/v1/dashboard", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const st = getCloudState() || {};
+      const sys = getSystemStatus();
+      const desk = getDeskStatusInfo();
+      const { dateStr, timeStr, readable } = getColombiaNowParts();
+
+      // Modo No Molestar
+      const bm = st.busyMode || {};
+      let minutesRemaining = null;
+      if (bm.active && bm.until) {
+        const diffMs = new Date(bm.until).getTime() - Date.now();
+        minutesRemaining = diffMs > 0 ? Math.ceil(diffMs / 60000) : 0;
+      }
+
+      // Agenda pendiente
+      const rawTasks = Array.isArray(st.agendaTasks) ? st.agendaTasks : [];
+      const agenda = rawTasks
+        .filter((t) => t && !t.completed)
+        .sort((a, b) => String(a.dueDate || "").localeCompare(String(b.dueDate || "")))
+        .slice(0, 20)
+        .map((t) => ({
+          id: t.id,
+          title: t.title,
+          dueDate: t.dueDate,
+          dueTime: t.dueTime || "07:00",
+          notes: t.notes || "",
+        }));
+
+      // Rutinas activas
+      const allScheds = Array.isArray(getSchedules()) ? getSchedules() : [];
+      const routines = allScheds
+        .filter((s) => s && s.active && !s.parentEventId)
+        .slice(0, 20)
+        .map((s) => ({
+          id: s.id,
+          contactName: s.contactName || s.target,
+          target: s.target,
+          time: s.time,
+          specificDate: s.specificDate || null,
+          recurring: Boolean(s.recurring),
+          message: s.message,
+          pauseUntil: s.pauseUntil || null,
+        }));
+
+      // Finanzas del mes actual (consulta ligera a MongoDB)
+      const monthPrefix = String(dateStr || "").slice(0, 7); // YYYY-MM
+      let finances = { month: monthPrefix, income: 0, expense: 0, balance: 0, count: 0, recent: [] };
+      const { connected, db } = getMongo();
+      if (connected && db) {
+        try {
+          const docs = await db
+            .collection("finances")
+            .find({ dateStr: { $regex: `^${monthPrefix}` } })
+            .sort({ timestamp: -1, _id: -1 })
+            .limit(40)
+            .toArray();
+          let income = 0;
+          let expense = 0;
+          for (const d of docs) {
+            const val = Number(d.numericAmount || d.amount || 0);
+            if (String(d.type || "").toLowerCase() === "income") income += val;
+            else expense += val;
+          }
+          finances = {
+            month: monthPrefix,
+            income,
+            expense,
+            balance: income - expense,
+            count: docs.length,
+            recent: docs.slice(0, 8).map((d) => ({
+              id: String(d._id || ""),
+              type: String(d.type || "expense").toLowerCase(),
+              amount: Number(d.numericAmount || d.amount || 0),
+              description: d.description || d.merchant || "Movimiento",
+              dateStr: d.dateStr || "",
+            })),
+          };
+        } catch (_) {}
+      }
+
+      return res.json({
+        ok: true,
+        serverTime: { dateStr, timeStr, readable },
+        system: {
+          whatsappStatus: sys.whatsappStatus,
+          connectedNumber: sys.connectedNumber || "",
+          mongoConnected: Boolean(connected),
+          ramMb: sys.ramMb,
+          ramLimitMb: 512,
+          uptimeStr: sys.uptimeStr,
+          gmailPersonal: Boolean(st.gmailOAuth?.Personal),
+          gmailUni: Boolean(st.gmailOAuth?.Uniguajira),
+        },
+        desk,
+        busyMode: {
+          active: Boolean(bm.active),
+          reason: bm.reason || "",
+          until: bm.until || null,
+          minutesRemaining,
+          handledCount: Number(bm.handledCount || 0),
+        },
+        agenda,
+        routines,
+        finances,
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // 3. Historial del chat móvil (hilo limpio propio)
+  app.get("/api/v1/chat/history", (req, res) => {
+    if (!checkAuth(req, res)) return;
+    const map = getChatHistoryMap();
+    const raw = (map && map.get(MOBILE_JID)) || [];
+    const messages = raw.slice(-20).map((m) => ({
+      role: m.role === "model" || m.role === "assistant" ? "assistant" : "user",
+      text: String(m.text || m.content || "").trim(),
+    })).filter((m) => m.text);
+    return res.json({ ok: true, messages });
+  });
+
+  app.delete("/api/v1/chat/history", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    const map = getChatHistoryMap();
+    if (map) map.delete(MOBILE_JID);
+    const { connected, db } = getMongo();
+    if (connected && db) {
+      try {
+        await db.collection("chat_histories").deleteOne({ jid: MOBILE_JID });
+      } catch (_) {}
+    }
+    return res.json({ ok: true, cleared: true });
+  });
+
+  // 4. Chat texto + imagen opcional con el cerebro real de LILA Cloud
+  app.post("/api/v1/chat", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const message = String(req.body?.message || "").trim();
+      const imageBase64 = String(req.body?.imageBase64 || "").replace(/^data:[^;]+;base64,/, "").trim();
+      const imageMime = String(req.body?.imageMime || "image/jpeg").split(";")[0].trim();
+
+      if (!message && !imageBase64) {
+        return res.status(400).json({ ok: false, error: "Envíe un mensaje o una imagen." });
+      }
+
+      const inlineMedia = imageBase64
+        ? { mimeType: imageMime || "image/jpeg", data: imageBase64 }
+        : null;
+      const finalPrompt = message || "Analiza esta imagen y dime qué información relevante contiene.";
+      const reply = await askLilaCloudAI(finalPrompt, MOBILE_JID, true, null, inlineMedia);
+
+      return res.json({
+        ok: true,
+        reply: String(reply || "Listo, Señor Carlos.").trim(),
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // 5. Chat por voz (Groq Whisper + Cerebro LILA)
+  app.post("/api/v1/voice", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const audioBase64 = req.body?.audioBase64 || "";
+      const mimeType = req.body?.mimeType || "audio/webm";
+      const { text: transcript, provider } = await transcribeBase64Audio({
+        audioBase64,
+        mimeType,
+        groqApiKey: getGroqApiKey(),
+        geminiApiKey: getGeminiApiKey(),
+      });
+      const reply = await askLilaCloudAI(transcript, MOBILE_JID, true, null, null);
+      return res.json({
+        ok: true,
+        transcript,
+        sttProvider: provider,
+        reply: String(reply || "Listo, Señor Carlos.").trim(),
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // 6. Acciones rápidas directas (1 toque, 0 tokens de IA)
+  app.post("/api/v1/actions/busy-mode", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const active = Boolean(req.body?.active);
+      const reason = String(req.body?.reason || "en modo no molestar").trim();
+      const durationMinutes = Number(req.body?.durationMinutes || 0);
+      const message = await executeCloudToolCall("set_busy_mode", { active, reason, durationMinutes });
+      return res.json({ ok: true, active, reason, durationMinutes, message });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post("/api/v1/actions/agenda", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const action = String(req.body?.action || "complete").trim().toLowerCase();
+      if (action === "create") {
+        const title = String(req.body?.title || "").trim();
+        const dueDate = String(req.body?.dueDate || "").trim();
+        const dueTime = String(req.body?.dueTime || "07:00").trim();
+        const notes = String(req.body?.notes || "").trim();
+        if (!title || !dueDate) {
+          return res.status(400).json({ ok: false, error: "Se requieren 'title' y 'dueDate' (YYYY-MM-DD)." });
+        }
+        const message = await executeCloudToolCall("add_agenda_event", { title, dueDate, dueTime, notes });
+        return res.json({ ok: true, message });
+      }
+      const taskQuery = String(req.body?.taskQuery || req.body?.id || req.body?.title || "").trim();
+      if (!taskQuery) {
+        return res.status(400).json({ ok: false, error: "Se requiere 'taskQuery' o 'id'." });
+      }
+      const message = await executeCloudToolCall("update_or_complete_agenda_task", { taskQuery, action });
+      return res.json({ ok: true, message });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post("/api/v1/actions/routine", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const message = await executeCloudToolCall("pause_or_cancel_routine", {
+        routineId: req.body?.routineId || "",
+        target: req.body?.target || "",
+        messageKeyword: req.body?.messageKeyword || "",
+        deduplicateOnly: Boolean(req.body?.deduplicateOnly),
+        skipTodayOnly: Boolean(req.body?.skipTodayOnly),
+        pauseUntil: req.body?.pauseUntil || "",
+      });
+      return res.json({ ok: true, message });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post("/api/v1/actions/laptop", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const action = String(req.body?.action || "").trim().toLowerCase();
+      const confirmed = Boolean(req.body?.confirmed);
+      const actionMap = {
+        lock: { command: "bloquea el equipo", power: false },
+        screenshot: { command: "toma una captura de pantalla", power: false },
+        pause_music: { command: "pausa la música", power: false },
+        resume_music: { command: "reanuda la música", power: false },
+        battery: { command: "revisa la batería y el estado del sistema", power: false },
+        shutdown: { command: "apaga el equipo", power: true },
+        restart: { command: "reinicia el equipo", power: true },
+        sleep: { command: "suspende el equipo", power: true },
+      };
+      const entry = actionMap[action];
+      if (!entry) {
+        return res.status(400).json({ ok: false, error: "Acción de portátil no soportada." });
+      }
+      if (entry.power && !confirmed) {
+        return res.status(400).json({
+          ok: false,
+          requiresConfirmation: true,
+          error: "Las acciones de energía requieren confirmación explícita (confirmed: true).",
+        });
+      }
+      const message = await executeCloudToolCall("execute_on_laptop", {
+        command: entry.command,
+        confirmed: entry.power ? true : false,
+      });
+      return res.json({ ok: true, action, message });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post("/api/v1/actions/diagnose", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const applyFix = Boolean(req.body?.applyFix);
+      const report = await executeCloudToolCall("diagnose_and_repair_system", { applyFix });
+      return res.json({ ok: true, applyFix, report });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+}
+
+module.exports = { registerMobileApiV1Routes, extractBearerOrKey };
