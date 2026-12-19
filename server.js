@@ -172,6 +172,19 @@ let lastDecryptedInboundAt = Date.now();
 let consecutiveCiphertextFailures = 0;
 const lastSessionAssertByJid = new Map();
 const serverStartedAt = Date.now();
+let lastDeskSeenAt = 0;
+
+function getDeskStatusInfo() {
+  if (!lastDeskSeenAt) {
+    return { online: false, label: "DESCONECTADO / APAGADO (no se ha conectado desde el último inicio del servidor)", secondsAgo: null };
+  }
+  const secs = Math.max(0, Math.round((Date.now() - lastDeskSeenAt) / 1000));
+  if (secs <= 120) {
+    return { online: true, label: `EN LÍNEA / ENCENDIDO (último latido hace ${secs}s)`, secondsAgo: secs };
+  }
+  const mins = Math.round(secs / 60);
+  return { online: false, label: `DESCONECTADO / APAGADO (última conexión hace ${mins} min)`, secondsAgo: secs };
+}
 
 // --- PERSISTENCIA EN DISCO (cloud_state.json + schedules.json) + MONGODB ---
 const STATE_FILE = path.join(__dirname, "cloud_state.json");
@@ -2043,7 +2056,11 @@ const CLOUD_TOOLS_DECLARATIONS = [
       properties: {
         command: {
           type: "STRING",
-          description: "Instrucción exacta que LILA Desk debe ejecutar en el portátil (ej. 'pausa la música', 'dime en cuánto está la batería', 'crea un documento Word llamado...').",
+          description: "Instrucción exacta que LILA Desk debe ejecutar en el portátil (ej. 'pausa la música', 'dime en cuánto está la batería', 'apaga el portátil'). Para apagar/reiniciar/suspender, DEBE pedir confirmación primero al Señor Carlos y solo pasar confirmed=true cuando él confirme.",
+        },
+        confirmed: {
+          type: "BOOLEAN",
+          description: "true ÚNICAMENTE después de que el Señor Carlos confirmó explícitamente una orden de energía (apagar/reiniciar/suspender).",
         },
       },
       required: ["command"],
@@ -2588,40 +2605,83 @@ async function executeCloudToolCall(name, args) {
       const finAct = String(args?.action || "delete").trim().toLowerCase();
       const finQ = String(args?.query || "").trim().toLowerCase();
       if (!Array.isArray(cloudState.recentFinances)) cloudState.recentFinances = [];
-      let targetIdx = -1;
+
+      // 1. Buscar primero en MongoDB Atlas (fuente de verdad de get_finances_summary)
+      let mongoDoc = null;
+      if (isMongoConnected && mongoDb) {
+        try {
+          const col = mongoDb.collection("finances");
+          const recentDocs = await col.find({}).sort({ timestamp: -1 }).limit(30).toArray();
+          for (const d of recentDocs) {
+            const hay = `${d.description || ""} ${d.to || ""} ${d.amount || ""} ${d.numericAmount || ""} ${d.category || ""}`.toLowerCase();
+            if (!finQ || hay.includes(finQ)) {
+              mongoDoc = d;
+              break;
+            }
+          }
+        } catch (err) {
+          console.warn("[LILA Finances] Error buscando en MongoDB:", err.message);
+        }
+      }
+
+      // 2. Buscar también en caché local cloudState.recentFinances
+      let localIdx = -1;
       for (let i = cloudState.recentFinances.length - 1; i >= 0; i--) {
         const item = cloudState.recentFinances[i];
-        const hay = `${item.description || ""} ${item.amount || ""} ${item.category || ""}`.toLowerCase();
-        if (!finQ || hay.includes(finQ)) {
-          targetIdx = i;
+        if (mongoDoc && item.timestamp && item.timestamp === mongoDoc.timestamp) {
+          localIdx = i;
+          break;
+        }
+        const hay = `${item.description || ""} ${item.to || ""} ${item.amount || ""} ${item.numericAmount || ""} ${item.category || ""}`.toLowerCase();
+        if (!mongoDoc && (!finQ || hay.includes(finQ))) {
+          localIdx = i;
           break;
         }
       }
-      if (targetIdx === -1) {
+
+      const targetItem = mongoDoc || (localIdx >= 0 ? cloudState.recentFinances[localIdx] : null);
+      if (!targetItem) {
         return `No encontré ningún movimiento financiero reciente que coincida con '${finQ || "el último registrado"}'.`;
       }
-      const targetItem = cloudState.recentFinances[targetIdx];
+
       if (finAct === "delete") {
-        cloudState.recentFinances.splice(targetIdx, 1);
-        saveCloudState(true);
-        if (isMongoConnected && mongoDb && targetItem.id) {
-          await mongoDb.collection("finances").deleteOne({ id: targetItem.id }).catch(() => {});
+        if (localIdx >= 0) {
+          cloudState.recentFinances.splice(localIdx, 1);
+          saveCloudState(true);
         }
-        return `Movimiento eliminado correctamente: ${targetItem.description} ($${Number(targetItem.amount || 0).toLocaleString("es-CO")} COP).`;
+        if (isMongoConnected && mongoDb && mongoDoc && mongoDoc._id) {
+          await mongoDb.collection("finances").deleteOne({ _id: mongoDoc._id }).catch(() => {});
+        }
+        const label = targetItem.description || targetItem.to || "movimiento";
+        const amtLabel = targetItem.amount || formatColombianPesos(targetItem.numericAmount || 0);
+        return `Movimiento eliminado correctamente de MongoDB Atlas: ${label} (${amtLabel}).`;
       }
-      if (args?.newAmount !== undefined && Number(args.newAmount) > 0) targetItem.amount = Number(args.newAmount);
-      if (args?.newDescription) targetItem.description = String(args.newDescription).trim();
-      if (args?.newType && ["expense", "income"].includes(String(args.newType).toLowerCase())) {
-        targetItem.type = String(args.newType).toLowerCase();
+
+      // Acción: editar (actualiza numericAmount, amount formateado, description y type en español)
+      const newNum = args?.newAmount !== undefined ? parseColombianAmount(args.newAmount) : Number(targetItem.numericAmount || 0);
+      const newAmtStr = newNum > 0 ? formatColombianPesos(newNum) : targetItem.amount;
+      const newDesc = args?.newDescription ? String(args.newDescription).trim() : (targetItem.description || "");
+      const newTo = args?.newDescription ? String(args.newDescription).trim() : (targetItem.to || newDesc || "General");
+      let newType = targetItem.type || "gasto";
+      if (args?.newType) {
+        newType = /^(ingreso|income|recibido|abono)/i.test(String(args.newType)) ? "ingreso" : "gasto";
       }
-      saveCloudState(true);
-      if (isMongoConnected && mongoDb && targetItem.id) {
+
+      if (localIdx >= 0) {
+        cloudState.recentFinances[localIdx].numericAmount = newNum;
+        cloudState.recentFinances[localIdx].amount = newAmtStr;
+        cloudState.recentFinances[localIdx].description = newDesc;
+        cloudState.recentFinances[localIdx].to = newTo;
+        cloudState.recentFinances[localIdx].type = newType;
+        saveCloudState(true);
+      }
+      if (isMongoConnected && mongoDb && mongoDoc && mongoDoc._id) {
         await mongoDb.collection("finances").updateOne(
-          { id: targetItem.id },
-          { $set: { amount: targetItem.amount, description: targetItem.description, type: targetItem.type } }
+          { _id: mongoDoc._id },
+          { $set: { numericAmount: newNum, amount: newAmtStr, description: newDesc, to: newTo, type: newType } }
         ).catch(() => {});
       }
-      return `Movimiento actualizado correctamente: ${targetItem.description} ($${Number(targetItem.amount || 0).toLocaleString("es-CO")} COP, ${targetItem.type === "income" ? "Ingreso" : "Gasto"}).`;
+      return `Movimiento actualizado correctamente en MongoDB Atlas: ${newDesc || newTo} (${newAmtStr}, ${newType === "ingreso" ? "Ingreso" : "Gasto"}).`;
     }
     case "check_gmail":
       return await checkGmailLive(args?.query || "is:unread newer_than:2d", args?.account || "All");
@@ -2759,6 +2819,20 @@ async function executeCloudToolCall(name, args) {
         }
       } else if (!specificDate && !isRecurring && cleanTime > currentHHMM) {
         specificDate = todayStr;
+      }
+
+      // Filtro antiduplicados: evitar crear 2 recordatorios idénticos para el mismo destino, hora y fecha
+      const normMsg = String(args.message || "").trim().toLowerCase().replace(/\s+/g, " ");
+      const dupSched = schedules.find(
+        (s) =>
+          s.active &&
+          s.target === targetStr &&
+          s.time === cleanTime &&
+          (s.specificDate || null) === (specificDate || null) &&
+          String(s.message || "").trim().toLowerCase().replace(/\s+/g, " ") === normMsg
+      );
+      if (dupSched) {
+        return `Señor Carlos, ese recordatorio ya estaba programado para '${contactName}' a las ${cleanTime}${specificDate ? ` (${specificDate})` : ""}. No se creó ningún duplicado.`;
       }
 
       const newItem = {
@@ -3001,16 +3075,27 @@ async function executeCloudToolCall(name, args) {
     case "execute_on_laptop": {
       const cmdText = String(args?.command || "").trim();
       if (!cmdText) return "Por favor indique qué comando desea ejecutar en su portátil.";
+      const deskSt = getDeskStatusInfo();
+      if (!deskSt.online) {
+        return `Señor Carlos, su portátil (LILA Desk) aparece actualmente ${deskSt.label}. No se envió la orden "${cmdText}" porque el equipo no está conectado.`;
+      }
+      const isPowerCmd = /\b(?:apag[ao]|reinici[ao]|suspend[eo]|shutdown|restart|reboot|sleep)\b/i.test(cmdText);
+      const isConfirmed = Boolean(args?.confirmed);
+      if (isPowerCmd && !isConfirmed) {
+        return `⚠️ Confirmación requerida: El portátil está EN LÍNEA, pero "${cmdText}" es una acción de energía delicada. Pregunte al Señor Carlos si confirma ejecutarla (si responde Sí, vuelva a invocar execute_on_laptop con confirmed=true).`;
+      }
       const nowMs = Date.now();
+      const ttlMs = isPowerCmd ? 2 * 60 * 1000 : 15 * 60 * 1000; // 2 min máx. para energía, 15 min para resto
       const cmdObj = {
         id: "desk_" + nowMs.toString(36),
         command: cmdText,
+        confirmed: isConfirmed,
         createdAt: new Date(nowMs).toISOString(),
-        expiresAt: nowMs + 15 * 60 * 1000, // Expira a los 15 min si el portátil está apagado
+        expiresAt: nowMs + ttlMs,
       };
       pendingDeskCommands.push(cmdObj);
       if (pendingDeskCommands.length > 20) pendingDeskCommands.shift();
-      return `Orden remota encolada para LILA Desk (su portátil): "${cmdText}". Caducará automáticamente en 15 minutos si el portátil está apagado.`;
+      return `Orden remota enviada a LILA Desk (portátil EN LÍNEA): "${cmdText}". ${isPowerCmd ? "El portátil ejecutará la acción en unos segundos con aviso previo de 10 s." : "En cuanto termine, le enviaré el resultado aquí."}`;
     }
     case "search_web_live": {
       return await searchWebLive(String(args?.query || ""));
@@ -3355,15 +3440,22 @@ async function callGeminiWithFallback(
         }
 
         // Guardia anti-alucinación: si la IA promete recordar/avisar a una hora específica sin haber llamado a schedule_whatsapp_message ni add_agenda_event
+        // NUNCA disparar si el usuario solo estaba consultando rutinas/recordatorios existentes o ya se llamó a get_scheduled_routines/get_pending_tasks.
+        const isQueryingRoutines =
+          /(?:qu[eé]|cu[aá]l(?:es)?|hay\s+alg[uú]n|tengo\s+alg[uú]n|mu[eé]strame|lista|ver|revisa).*(?:rutina|recordatorio|agenda|pendiente|programad)/i.test(
+            userPromptText
+          ) || /\?\s*$/.test(String(userPromptText || "").trim());
         const claimedReminderSet =
-          /(le recordar[eé]|te recordar[eé]|le avisar[eé]|queda programad[oa]|he programado|recordatorio.*programado|rutina.*programada)/i.test(
-            stepText
-          ) && /\b\d{1,2}(:\d{2})?\s*(a\.?\s*m\.?|p\.?\s*m\.?|de la|hrs|horas)?\b/i.test(`${userPromptText} ${stepText}`);
+          !isQueryingRoutines &&
+          /(le recordar[eé]|te recordar[eé]|le avisar[eé]|he programado|acabo de programar)/i.test(stepText) &&
+          /\b\d{1,2}(:\d{2})?\s*(a\.?\s*m\.?|p\.?\s*m\.?|de la|hrs|horas)?\b/i.test(`${userPromptText} ${stepText}`);
         if (
           enableTools &&
           claimedReminderSet &&
           !calledTools.has("schedule_whatsapp_message") &&
-          !calledTools.has("add_agenda_event")
+          !calledTools.has("add_agenda_event") &&
+          !calledTools.has("get_scheduled_routines") &&
+          !calledTools.has("get_pending_tasks")
         ) {
           currentContents = [
             ...currentContents,
@@ -3422,7 +3514,13 @@ async function callGeminiWithFallback(
           /(he\s+(?:registrado|anotado|guardado).*(?:gasto|ingreso|pago|transferencia|movimiento)|(?:gasto|ingreso|pago)\s+(?:registrado|anotado|guardado))/i.test(
             stepText
           );
-        if (enableTools && claimedFinanceSaved && !calledTools.has("record_finance_transaction")) {
+        if (
+          enableTools &&
+          claimedFinanceSaved &&
+          !calledTools.has("record_finance_transaction") &&
+          !calledTools.has("get_finances_summary") &&
+          !calledTools.has("delete_or_edit_finance_transaction")
+        ) {
           currentContents = [
             ...currentContents,
             { role: "model", parts: [{ text: stepText }] },
@@ -3783,10 +3881,12 @@ async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, on
     `5. CORREOS GMAIL PROPIOS DEL SEÑOR CARLOS: Su correo Personal es '${ownerPersonalEmail}' y su correo Institucional/Uniguajira es '${ownerUniEmail}'. Si pide enviar un correo 'a mi institucional' o 'a mi cuenta de la universidad', el destinatario 'to' es SIEMPRE '${ownerUniEmail}' (jamás uses correos de terceros como comunicaciones@uniguajira.edu.co). Si pide enviar 'a mi correo personal', el destinatario 'to' es '${ownerPersonalEmail}'.\n` +
     "6. ÓRDENES MÚLTIPLES Y GRUPOS DE WHATSAPP: Si el Señor Carlos pide dos o más cosas en un mismo mensaje, invoca TODAS las herramientas necesarias. Si te pide escribir o presentarte en OTRO grupo o contacto de WhatsApp (ej. 'escríbele en el grupo Cuarto gamer' o 'mándale un mensaje a mi mamá'), invoca `send_whatsapp_message` con el nombre en `target`.\n" +
     `7. FAMILIA Y VÍNCULOS APRENDIDOS (${relPairs}): Mamá es Paula (él le dice 'Pechy', saludo natural sin cursilerías). Tiene dos hermanas: Nelly y Perla. Si el Señor Carlos te enseña un vínculo nuevo (ej. 'mi prima es Vero' o 'el número de Vero es...'), invoca \`save_contact_or_relationship\` para aprenderlo permanentemente.\n` +
-    "8. MEMORIA DE CHATS, DELEGACIÓN, CONTACTOS Y MODO NO MOLESTAR / OCUPADO: Si el Señor Carlos pregunta qué le dijo alguien ('¿qué me dijo mi mamá?', '¿de qué hablaron en el grupo?'), invoca `get_chat_history`. Si pregunta si tienes un contacto o pide ver sus contactos, invoca `list_or_search_contacts`. Si te pide hablar con alguien para averiguar algo ('pregúntale a mi mamá qué hará de almuerzo y me avisas'), invoca `delegate_conversation`. Si dice que va a estar ocupado, que no lo molesten, durmiendo, en clase o en el gym ('activa modo no molestar', 'activa modo ocupado'), invoca `set_busy_mode`. Estado actual del Modo No Molestar / Ocupado: " +
+    "8. MEMORIA DE CHATS, DELEGACIÓN, CONTACTOS Y MODO NO MOLESTAR / OCUPADO: Si el Señor Carlos pregunta qué le dijo alguien ('¿qué me dijo mi mamá?', '¿de qué hablaron en el grupo?'), invoca `get_chat_history`. Si pregunta si tienes un contacto o pide ver sus contactos, invoca `list_or_search_contacts`. Si te pide hablar con alguien para averiguar algo ('pregúntale a mi mamá qué hará de almuerzo y me avisas'), invoca `delegate_conversation`. Si dice que va a estar ocupado, que no lo molesten, durmiendo, en clase o en el gym ('activa modo no molestar', 'activa modo ocupado'), invoca `set_busy_mode`. ESTADO REAL VERIFICADO DEL SERVIDOR AHORA MISMO PARA EL MODO NO MOLESTAR: " +
     busyStatusStr +
-    ".\n" +
-    "9. BÚSQUEDA WEB, BRIEFING MATUTINO Y CONTROL REMOTO DEL PORTÁTIL: Posees `search_web_live` para buscar información en tiempo real en Google, `get_daily_briefing` para entregarle el informe ejecutivo del día, y `execute_on_laptop` para enviar órdenes remotas a su portátil Windows (LILA Desk) cuando pida controlar música, ver batería o crear documentos en su PC. También puedes analizar imágenes (comprobantes de Nequi, horarios, tableros) y notas de voz que el Señor Carlos te envíe.\n" +
+    " (REGLA INQUEBRANTABLE: Si el Señor Carlos pregunta si el Modo No Molestar está activo o sigue activo, responde ÚNICAMENTE según este estado real del servidor e IGNORA cualquier mensaje anterior del historial que diga lo contrario).\n" +
+    "9. BÚSQUEDA WEB, BRIEFING MATUTINO Y CONTROL REMOTO DEL PORTÁTIL: Posees `search_web_live` para buscar información en tiempo real en Google, `get_daily_briefing` para entregarle el informe ejecutivo del día, y `execute_on_laptop` para enviar órdenes remotas a su portátil Windows (LILA Desk). ESTADO REAL VERIFICADO DEL PORTÁTIL (LILA DESK) AHORA MISMO: " +
+    getDeskStatusInfo().label +
+    ". Si el Señor Carlos pregunta si el portátil está encendido o conectado, responde DIRECTAMENTE con este estado real sin mandar comandos innecesarios. Si está DESCONECTADO, jamás digas que apagaste o ejecutaste algo en el portátil.\n" +
     `11. FECHA Y HORA ACTUAL: Hoy es ${readable} (${dateStr}), hora actual en Colombia: ${timeStr}. Próximos 14 días exactos: ${buildNext14DaysCalendar(dateStr)}. ${locStr}${routinesInfo}${chatContextHint}${lastMailInfo}`;
 
   const history = chatHistoryByJid.get(jid) || [];
@@ -5065,10 +5165,16 @@ app.get("/ping", async (req, res) => {
 
 // Endpoint ultra-liviano (~25 bytes) para que LILA Desk consulte comandos remotos y Modo No Molestar sin gastar ancho de banda en Render
 app.get("/desk-poll", requireAuth, (req, res) => {
-  const cmds = pendingDeskCommands.splice(0, pendingDeskCommands.length);
+  lastDeskSeenAt = Date.now();
+  const nowMs = Date.now();
+  const validCmds = [];
+  while (pendingDeskCommands.length > 0) {
+    const c = pendingDeskCommands.shift();
+    if (!c?.expiresAt || c.expiresAt > nowMs) validCmds.push(c);
+  }
   res.json({
     dnd: Boolean(cloudState.busyMode?.active),
-    cmds,
+    cmds: validCmds,
   });
 });
 
@@ -5077,6 +5183,7 @@ app.get("/status", requireAuth, async (req, res) => {
     cloudState.currentLocation?.placeName ||
     (cloudState.currentLocation?.wifiSsid ? `Wi-Fi: ${cloudState.currentLocation.wifiSsid}` : "Riohacha / Hatonuevo");
   const mem = getMemoryAndUptimeSummary();
+  const deskInfo = getDeskStatusInfo();
   res.json({
     ok: true,
     service: "LILA Cloud",
@@ -5087,6 +5194,8 @@ app.get("/status", requireAuth, async (req, res) => {
     uptime: mem.uptimeStr,
     location: loc,
     busyMode: cloudState.busyMode,
+    deskOnline: deskInfo.online,
+    deskStatus: deskInfo.label,
     telegramLinked: Boolean(cloudState.telegramChatId),
     mongoConnected: isMongoConnected,
     gmailSynced: {
