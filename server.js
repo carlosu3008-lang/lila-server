@@ -177,8 +177,28 @@ let consecutiveCiphertextFailures = 0;
 const lastSessionAssertByJid = new Map();
 const serverStartedAt = Date.now();
 let lastDeskSeenAt = 0;
+const deskSseClients = new Set();
+
+function pushCommandToDeskSse(cmdObj) {
+  if (deskSseClients.size === 0) return false;
+  const payload = `event: command\ndata: ${JSON.stringify(cmdObj)}\n\n`;
+  let delivered = false;
+  for (const res of [...deskSseClients]) {
+    try {
+      res.write(payload);
+      delivered = true;
+    } catch (_) {
+      deskSseClients.delete(res);
+    }
+  }
+  return delivered;
+}
 
 function getDeskStatusInfo() {
+  if (deskSseClients.size > 0) {
+    lastDeskSeenAt = Date.now();
+    return { online: true, label: "EN LÍNEA / ENCENDIDO (canal tiempo real SSE)", secondsAgo: 0 };
+  }
   if (!lastDeskSeenAt) {
     return { online: false, label: "DESCONECTADO / APAGADO (no se ha conectado desde el último inicio del servidor)", secondsAgo: null };
   }
@@ -3152,9 +3172,12 @@ async function executeCloudToolCall(name, args) {
         createdAt: new Date(nowMs).toISOString(),
         expiresAt: nowMs + ttlMs,
       };
-      pendingDeskCommands.push(cmdObj);
-      if (pendingDeskCommands.length > 20) pendingDeskCommands.shift();
-      return `Orden remota enviada a LILA Desk (portátil EN LÍNEA): "${cmdText}". ${isPowerCmd ? "El portátil ejecutará la acción en unos segundos con aviso previo de 10 s." : "En cuanto termine, le enviaré el resultado aquí."}`;
+      const deliveredNow = pushCommandToDeskSse(cmdObj);
+      if (!deliveredNow) {
+        pendingDeskCommands.push(cmdObj);
+        if (pendingDeskCommands.length > 20) pendingDeskCommands.shift();
+      }
+      return `Orden remota enviada ${deliveredNow ? "al instante (tiempo real) " : ""}a LILA Desk (portátil EN LÍNEA): "${cmdText}". ${isPowerCmd ? "El portátil ejecutará la acción en unos segundos con aviso previo de 10 s." : "En cuanto termine, le enviaré el resultado aquí."}`;
     }
     case "search_web_live": {
       return await searchWebLive(String(args?.query || ""));
@@ -5246,6 +5269,45 @@ app.get("/desk-poll", requireAuth, (req, res) => {
   res.json({
     dnd: Boolean(cloudState.busyMode?.active),
     cmds: validCmds,
+  });
+});
+
+// Canal SSE en tiempo real (< 1s) para empujar órdenes al portátil al instante sin polling frecuente
+app.get("/desk-stream", requireAuth, (req, res) => {
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  if (typeof res.flushHeaders === "function") res.flushHeaders();
+
+  lastDeskSeenAt = Date.now();
+  deskSseClients.add(res);
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, dnd: Boolean(cloudState.busyMode?.active) })}\n\n`);
+
+  // Entregar inmediatamente cualquier orden que haya quedado en cola durante una reconexión
+  const nowMs = Date.now();
+  while (pendingDeskCommands.length > 0) {
+    const c = pendingDeskCommands.shift();
+    if (!c?.expiresAt || c.expiresAt > nowMs) {
+      try {
+        res.write(`event: command\ndata: ${JSON.stringify(c)}\n\n`);
+      } catch (_) {}
+    }
+  }
+
+  const heartbeat = setInterval(() => {
+    lastDeskSeenAt = Date.now();
+    try {
+      res.write(": ping\n\n");
+    } catch (_) {
+      clearInterval(heartbeat);
+      deskSseClients.delete(res);
+    }
+  }, 25000);
+
+  req.on("close", () => {
+    clearInterval(heartbeat);
+    deskSseClients.delete(res);
   });
 });
 
