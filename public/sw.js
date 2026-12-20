@@ -1,9 +1,9 @@
-const CACHE_NAME = "lila-pwa-v6";
+const CACHE_NAME = "lila-pwa-v7";
 const STATIC_ASSETS = [
   "/app/",
   "/app/index.html",
-  "/app/styles.css",
-  "/app/app.js",
+  "/app/styles.css?v=7",
+  "/app/app.js?v=7",
   "/app/manifest.json",
   "/app/icon.svg",
 ];
@@ -26,9 +26,8 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-  // Nunca cachear llamadas dinámicas a la API
   if (url.pathname.startsWith("/api/")) return;
   event.respondWith(
-    fetch(event.request).catch(() => caches.match(event.request))
+    fetch(event.request, { cache: "no-store" }).catch(() => caches.match(event.request))
   );
 });

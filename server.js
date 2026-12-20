@@ -34,7 +34,7 @@ const { registerUnifiedApiRoutes } = require("./src/routes/unified_api");
 const { registerMobileApiV1Routes } = require("./src/routes/mobile_api_v1");
 
 const app = express();
-app.use(express.json({ limit: "5mb" }));
+app.use(express.json({ limit: "8mb" }));
 
 const PORT = process.env.PORT || 3001;
 const LILA_SECRET_KEY = (process.env.LILA_SECRET_KEY || "lila_secret_2026").trim();
@@ -5855,24 +5855,67 @@ async function downloadTelegramFileBuffer(fileId) {
 
 async function transcribeRawAudioBuffer(audioBuffer, mimeType = "audio/ogg") {
   if (!audioBuffer || audioBuffer.length === 0) return null;
+  const cleanMime = String(mimeType || "audio/ogg").split(";")[0].trim() || "audio/ogg";
   if (GROQ_API_KEY && typeof FormData !== "undefined" && typeof Blob !== "undefined") {
     try {
       const form = new FormData();
-      form.append("file", new Blob([audioBuffer], { type: mimeType }), "tg_voice.ogg");
+      form.append("file", new Blob([audioBuffer], { type: cleanMime }), "tg_voice.ogg");
       form.append("model", "whisper-large-v3-turbo");
       form.append("language", "es");
       form.append("response_format", "json");
       const res = await fetchWithTimeout(
         "https://api.groq.com/openai/v1/audio/transcriptions",
         { method: "POST", headers: { Authorization: `Bearer ${GROQ_API_KEY}` }, body: form },
-        15000
+        18000
       );
       if (res.ok) {
         const d = await res.json();
         const t = String(d?.text || "").trim();
         if (t) return t;
+      } else {
+        const errBody = await res.text().catch(() => "");
+        console.warn(`[LILA Telegram STT] Groq HTTP ${res.status}: ${errBody.slice(0, 180)}`);
       }
-    } catch (_) {}
+    } catch (groqErr) {
+      console.warn(`[LILA Telegram STT] Groq falló, intentando Gemini: ${groqErr.message}`);
+    }
+  }
+  // Respaldo multimodal con Gemini 2.5 Flash
+  if (GEMINI_API_KEY) {
+    try {
+      const base64Audio = audioBuffer.toString("base64");
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+      const res = await fetchWithTimeout(
+        url,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  { inlineData: { mimeType: cleanMime, data: base64Audio } },
+                  { text: "Transcribe exactamente lo que se dice en esta nota de voz en español. Devuelve ÚNICAMENTE el texto transcrito, sin comillas ni explicaciones." },
+                ],
+              },
+            ],
+            generationConfig: { temperature: 0.1, maxOutputTokens: 300 },
+          }),
+        },
+        20000
+      );
+      if (res.ok) {
+        const d = await res.json();
+        const text = (d?.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join(" ").trim();
+        if (text) return text;
+      } else {
+        const errBody = await res.text().catch(() => "");
+        console.warn(`[LILA Telegram STT] Gemini HTTP ${res.status}: ${errBody.slice(0, 180)}`);
+      }
+    } catch (gemErr) {
+      console.warn(`[LILA Telegram STT] Gemini falló: ${gemErr.message}`);
+    }
   }
   return null;
 }
