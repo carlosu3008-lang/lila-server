@@ -647,6 +647,10 @@
         deskLiveResult.hidden = false;
         deskLiveResult.textContent = `💻 ${liveMsg}`;
       }
+      if (res.imageBase64 && $("desk-screenshot-img") && $("desk-screenshot-wrap")) {
+        $("desk-screenshot-img").src = res.imageBase64;
+        $("desk-screenshot-wrap").hidden = false;
+      }
       const mPct = String(liveMsg).match(/(\d{1,3})\s*%/);
       if (
         mPct &&
@@ -686,6 +690,14 @@
       await sendLaptopAction({ action }, isPower);
     });
   });
+
+  const screenshotCloseBtn = $("desk-screenshot-close");
+  if (screenshotCloseBtn && $("desk-screenshot-wrap")) {
+    screenshotCloseBtn.addEventListener("click", () => {
+      $("desk-screenshot-wrap").hidden = true;
+      if ($("desk-screenshot-img")) $("desk-screenshot-img").src = "";
+    });
+  }
 
   // Deslizador de volumen exacto (envía 1 sola petición al soltar el dedo, 0 lag)
   const volSlider = $("vol-slider");

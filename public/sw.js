@@ -1,4 +1,4 @@
-const CACHE_NAME = "lila-pwa-v5";
+const CACHE_NAME = "lila-pwa-v6";
 const STATIC_ASSETS = [
   "/app/",
   "/app/index.html",

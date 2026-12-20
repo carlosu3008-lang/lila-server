@@ -356,6 +356,18 @@ html, body {
   margin-bottom: 10px;
   word-break: break-word;
 }
+.screenshot-wrap {
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.screenshot-wrap img {
+  width: 100%;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  display: block;
+}
 .row-inline { display: flex; align-items: center; gap: 6px; }
 .quick-form {
   display: flex;

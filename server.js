@@ -241,9 +241,18 @@ async function dispatchDeskCommandAndWait({ command, confirmed = false, source =
   }
 
   if (waitPromise && deliveredNow) {
-    const liveResult = await waitPromise;
-    if (liveResult !== null) {
-      return { ok: true, delivered: true, realtime: true, result: String(liveResult), message: String(liveResult) };
+    const livePayload = await waitPromise;
+    if (livePayload !== null) {
+      const liveText = typeof livePayload === "object" ? String(livePayload.text || "") : String(livePayload);
+      const liveImg = typeof livePayload === "object" ? livePayload.imageBase64 || null : null;
+      return {
+        ok: true,
+        delivered: true,
+        realtime: true,
+        result: liveText,
+        message: liveText,
+        ...(liveImg ? { imageBase64: liveImg } : {}),
+      };
     }
   } else if (waitPromise) {
     const w = pendingDeskResultWaiters.get(cmdId);
@@ -5605,7 +5614,7 @@ app.post("/sync", requireAuth, (req, res) => {
 
 app.post("/desk-command-result", requireAuth, async (req, res) => {
   try {
-    const { id, command, result, source } = req.body || {};
+    const { id, command, result, source, imageBase64 } = req.body || {};
     const cleanResult = String(result || "Ejecutado exitosamente.").trim();
 
     // Si la orden vino de la App Móvil y hay una petición esperando el resultado en vivo, resolverla al instante
@@ -5613,7 +5622,7 @@ app.post("/desk-command-result", requireAuth, async (req, res) => {
       const waiter = pendingDeskResultWaiters.get(id);
       clearTimeout(waiter.timer);
       pendingDeskResultWaiters.delete(id);
-      waiter.resolve(cleanResult);
+      waiter.resolve({ text: cleanResult, imageBase64: imageBase64 || null });
     }
 
     // Solo notificar por WhatsApp/Telegram si la orden NO salió de la App Móvil (evita spam y eco)

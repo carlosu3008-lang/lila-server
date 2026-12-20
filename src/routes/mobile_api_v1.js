@@ -436,7 +436,13 @@ function registerMobileApiV1Routes(app, deps) {
           waitMs: 8500,
         });
         if (!out.ok) return res.status(400).json(out);
-        return res.json({ ok: true, action, result: out.result || out.message, message: out.message });
+        return res.json({
+          ok: true,
+          action,
+          result: out.result || out.message,
+          message: out.message,
+          ...(out.imageBase64 ? { imageBase64: out.imageBase64 } : {}),
+        });
       }
       const message = await executeCloudToolCall("execute_on_laptop", {
         command: entry.command,
