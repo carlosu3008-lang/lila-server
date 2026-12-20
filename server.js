@@ -24,7 +24,9 @@ const {
   buildNext14DaysCalendar,
   evaluateUnifiedBusyModeGuard,
   evaluateUnifiedLaptopGuard,
+  evaluateUnifiedActionRetryHint,
   deduplicateActiveSchedules,
+  parseColombianAmount,
   normalizeForMatch,
 } = require("./src/services/ai_helpers");
 const { extractCleanEmailBody } = require("./src/services/email_parser");
@@ -259,6 +261,31 @@ async function dispatchDeskCommandAndWait({ command, confirmed = false, source =
       ? `Orden enviada al portátil: "${cmdText}".`
       : `Orden encolada para el portátil: "${cmdText}".`,
   };
+}
+
+function pushDndStateToDeskSse(isActive) {
+  if (deskSseClients.size === 0) return;
+  const payload = `event: connected\ndata: ${JSON.stringify({ ok: true, dnd: Boolean(isActive) })}\n\n`;
+  for (const res of [...deskSseClients]) {
+    try {
+      res.write(payload);
+    } catch (_) {
+      deskSseClients.delete(res);
+    }
+  }
+}
+
+function ensureBusyModeFresh() {
+  const bm = cloudState.busyMode;
+  if (bm && bm.active && bm.untilTimestamp && Date.now() >= Number(bm.untilTimestamp)) {
+    bm.active = false;
+    bm.untilTimestamp = null;
+    saveCloudState(true);
+    pushDndStateToDeskSse(false);
+    console.log("[LILA] ⏰ Modo No Molestar expirado automáticamente por temporizador.");
+    return true;
+  }
+  return false;
 }
 
 function getDeskStatusInfo() {
@@ -722,18 +749,6 @@ async function syncAllAuthToMongo() {
 }
 
 // --- REGISTRO DE FINANZAS Y GASTOS (Nequi / Bancolombia / Efectivo) ---
-function parseColombianAmount(rawAmount) {
-  if (typeof rawAmount === "number" && !Number.isNaN(rawAmount)) return Math.round(rawAmount);
-  const str = String(rawAmount || "").trim().toLowerCase();
-  if (!str) return 0;
-  const milMatch = str.match(/(\d+(?:[.,]\d+)?)\s*(mil|k)\b/i);
-  if (milMatch) {
-    return Math.round(parseFloat(milMatch[1].replace(",", ".")) * 1000);
-  }
-  const cleaned = str.replace(/,\d{1,2}$/, "").replace(/\D/g, "");
-  return cleaned ? parseInt(cleaned, 10) : 0;
-}
-
 function formatColombianPesos(num) {
   const n = Number(num) || 0;
   return "$" + n.toLocaleString("es-CO");
@@ -754,7 +769,7 @@ async function recordFinanceTransaction({
   const parsedNum = numericAmount > 0 ? Math.round(numericAmount) : parseColombianAmount(amount);
   const formattedAmount = parsedNum > 0 ? formatColombianPesos(parsedNum) : String(amount || "$0");
   const { dateStr, timeStr } = getColombiaNowParts();
-  const normalizedType = /^(ingreso|recibido|abono|entrada)/i.test(String(type || "")) ? "ingreso" : "gasto";
+  const normalizedType = /^(ingreso|income|recibido|abono|entrada)/i.test(String(type || "")) ? "ingreso" : "gasto";
 
   const entry = {
     from: String(from || "Señor Carlos").trim(),
@@ -962,7 +977,7 @@ function getColombiaNowParts() {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
-    hour12: false,
+    hourCycle: "h23",
   });
   const parts = Object.fromEntries(colFormatter.formatToParts(now).map((p) => [p.type, p.value]));
   const dateStr = `${parts.year}-${parts.month}-${parts.day}`;
@@ -1897,23 +1912,28 @@ function updateOrCompleteAgendaTask({
 function getPendingTasksSummary() {
   const { dateStr: todayStr } = getColombiaNowParts();
   const pending = cloudState.agendaTasks.filter((t) => !t.completed && t.dueDate >= todayStr);
+  const overdue = cloudState.agendaTasks.filter((t) => !t.completed && t.dueDate && t.dueDate < todayStr);
   pending.sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+  overdue.sort((a, b) => a.dueDate.localeCompare(b.dueDate));
 
-  if (pending.length === 0) {
+  if (pending.length === 0 && overdue.length === 0) {
     return "Señor Carlos, actualmente no tiene tareas ni compromisos pendientes registrados en su agenda.";
   }
 
-  const lines = pending.map((t) => {
-    const diff = calculateDaysDifference(t.dueDate, todayStr);
-    const whenStr = diff === 0 ? "¡Hoy!" : diff === 1 ? "Mañana" : `en ${diff} días (${t.dueDate})`;
-    return `- **${t.title}**: para ${whenStr}${t.notes ? " [" + t.notes + "]" : ""}`;
-  });
-
-  return (
-    `Señor Carlos, tiene ${pending.length} compromiso(s) pendiente(s) en su agenda:\n` +
-    lines.join("\n") +
-    "\n\n¿Desea que preparemos o repasemos algo con anticipación?"
-  );
+  const sections = [];
+  if (pending.length > 0) {
+    const lines = pending.map((t) => {
+      const diff = calculateDaysDifference(t.dueDate, todayStr);
+      const whenStr = diff === 0 ? "¡Hoy!" : diff === 1 ? "Mañana" : `en ${diff} días (${t.dueDate})`;
+      return `- **${t.title}**: para ${whenStr}${t.notes ? " [" + t.notes + "]" : ""}`;
+    });
+    sections.push(`Señor Carlos, tiene ${pending.length} compromiso(s) próximo(s) en su agenda:\n${lines.join("\n")}`);
+  }
+  if (overdue.length > 0) {
+    const oLines = overdue.map((t) => `- ⚠️ **${t.title}** *(Vencida: ${t.dueDate})*`);
+    sections.push(`⚠️ *Compromisos vencidos sin marcar como completados (${overdue.length}):*\n${oLines.join("\n")}`);
+  }
+  return sections.join("\n\n") + "\n\n¿Desea que marque alguna como completada o preparemos algo?";
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -2630,7 +2650,7 @@ function findMatchingEmailContext(targetHint = "") {
   return cloudState.lastEmailContext || list[0] || null;
 }
 
-async function executeCloudToolCall(name, args) {
+async function executeCloudToolCall(name, args, context = {}) {
   switch (name) {
     case "diagnose_and_repair_system":
       return await runSelfDiagnosticAndRepair(Boolean(args?.applyFix));
@@ -2664,8 +2684,8 @@ async function executeCloudToolCall(name, args) {
       if (isMongoConnected && mongoDb) {
         try {
           const col = mongoDb.collection("finances");
-          const query = minDateStr ? { timestamp: { $gte: minDateStr } } : {};
-          docs = await col.find(query).sort({ timestamp: -1 }).limit(30).toArray();
+          const query = minDateStr ? { dateStr: { $gte: minDateStr } } : {};
+          docs = await col.find(query).sort({ timestamp: -1 }).limit(100).toArray();
         } catch (err) {
           console.error("Error consultando finanzas en MongoDB:", err.message);
         }
@@ -2911,9 +2931,12 @@ async function executeCloudToolCall(name, args) {
       let specificDate = args.specificDate ? String(args.specificDate).trim() : null;
       let initialLastSentDate = null;
 
-      // REGLA ANTI-ENVÍO NOCTURNO: Si la hora programada hoy ya pasó (ej. son las 21:16 y programa para las 07:00),
-      // jamás enviarlo ahora mismo: marcarlo como ya cubierto hoy para que inicie mañana a su hora exacta.
-      if (!specificDate && cleanTime <= currentHHMM) {
+      // REGLA ANTI-ENVÍO NOCTURNO Y FECHA PASADA:
+      // Si la fecha viene en el pasado o es hoy a una hora que ya pasó, jamás enviarlo tarde: moverlo a mañana.
+      if (specificDate && specificDate < todayStr) {
+        return `Señor Carlos, la fecha '${specificDate}' ya pasó (hoy es ${todayStr}). Indíqueme una fecha futura para programar el recordatorio.`;
+      }
+      if ((!specificDate || specificDate === todayStr) && cleanTime <= currentHHMM) {
         if (isRecurring) {
           initialLastSentDate = todayStr;
         } else {
@@ -2996,10 +3019,14 @@ async function executeCloudToolCall(name, args) {
       const resolved = rawFilter ? resolveContactTarget(rawFilter) : { ok: false };
       const resolvedJid = resolved.ok ? resolved.jid : null;
 
+      if (!filterNorm && !keywordNorm && rawRoutineIds.length === 0) {
+        return "Señor Carlos, indique qué rutina o recordatorio desea cancelar (por nombre, tema o ID) para evitar cancelar todas por accidente.";
+      }
+
       let count = 0;
       const matchedLabels = [];
       for (const s of schedules) {
-        if (!s.active) continue;
+        if (!s.active || s.parentEventId) continue;
         const sId = String(s.id || "").trim().toLowerCase();
         const sTarget = normalizeForMatch(s.target || "");
         const sName = normalizeForMatch(s.contactName || "");
@@ -3209,6 +3236,7 @@ async function executeCloudToolCall(name, args) {
       }
       busyPendingTimers.clear();
       saveCloudState(true);
+      pushDndStateToDeskSse(isActive);
       if (!isActive) {
         return "Modo No Molestar / Ocupado desactivado, Señor Carlos. Ya no responderé automáticamente en sus chats privados y la voz de su portátil vuelve a estar activa.";
       }
@@ -3221,14 +3249,27 @@ async function executeCloudToolCall(name, args) {
     case "execute_on_laptop": {
       const cmdText = String(args?.command || "").trim();
       if (!cmdText) return "Por favor indique qué comando desea ejecutar en su portátil.";
+      const isPowerCmd = /\b(?:apag[ao]|reinici[ao]|suspend[eo]|shutdown|restart|reboot|sleep)\b/i.test(cmdText);
+      const isConfirmed = Boolean(args?.confirmed);
       const deskSt = getDeskStatusInfo();
       if (!deskSt.online) {
         return `Señor Carlos, su portátil (LILA Desk) aparece actualmente ${deskSt.label}. No se envió la orden "${cmdText}" porque el equipo no está conectado.`;
       }
-      const isPowerCmd = /\b(?:apag[ao]|reinici[ao]|suspend[eo]|shutdown|restart|reboot|sleep)\b/i.test(cmdText);
-      const isConfirmed = Boolean(args?.confirmed);
       if (isPowerCmd && !isConfirmed) {
         return `⚠️ Confirmación requerida: El portátil está EN LÍNEA, pero "${cmdText}" es una acción de energía delicada. Pregunte al Señor Carlos si confirma ejecutarla (si responde Sí, vuelva a invocar execute_on_laptop con confirmed=true).`;
+      }
+      // Si la orden vino del chat de la App Móvil, esperar resultado en vivo y NO spamear WhatsApp/Telegram
+      if (context?.jid === "mobile_app") {
+        const out = await dispatchDeskCommandAndWait({
+          command: cmdText,
+          confirmed: isConfirmed,
+          source: "mobile_app",
+          waitMs: 8500,
+        });
+        if (!out.ok) return out.error || "No se pudo ejecutar en el portátil.";
+        return out.result
+          ? `Resultado en tiempo real desde LILA Desk: ${out.result} (Nota: reporta exactamente este resultado al Señor Carlos sin inventar Spotify ni YouTube).`
+          : out.message;
       }
       const nowMs = Date.now();
       const ttlMs = isPowerCmd ? 2 * 60 * 1000 : 15 * 60 * 1000; // 2 min máx. para energía, 15 min para resto
@@ -3236,6 +3277,7 @@ async function executeCloudToolCall(name, args) {
         id: "desk_" + nowMs.toString(36),
         command: cmdText,
         confirmed: isConfirmed,
+        source: context?.jid ? String(context.jid) : "cloud_chat",
         createdAt: new Date(nowMs).toISOString(),
         expiresAt: nowMs + ttlMs,
       };
@@ -3244,7 +3286,11 @@ async function executeCloudToolCall(name, args) {
         pendingDeskCommands.push(cmdObj);
         if (pendingDeskCommands.length > 20) pendingDeskCommands.shift();
       }
-      return `Orden remota enviada ${deliveredNow ? "al instante (tiempo real) " : ""}a LILA Desk (portátil EN LÍNEA): "${cmdText}". ${isPowerCmd ? "El portátil ejecutará la acción en unos segundos con aviso previo de 10 s." : "En cuanto termine, le enviaré el resultado aquí."}`;
+      return `Orden remota enviada ${deliveredNow ? "al instante (tiempo real) " : ""}a LILA Desk (portátil EN LÍNEA): "${cmdText}". ${
+        isPowerCmd
+          ? "El portátil ejecutará la acción en unos segundos con aviso previo de 10 s."
+          : "En cuanto termine, le enviaré el resultado aquí. (Nota: no inventes si usará Spotify o YouTube a menos que el Señor Carlos lo haya especificado)."
+      }`;
     }
     case "search_web_live": {
       return await searchWebLive(String(args?.query || ""));
@@ -3326,7 +3372,7 @@ function getGroqToolsDeclarations() {
   return _cachedGroqTools;
 }
 
-async function callGroqWithToolsFallback(systemPrompt, history, userPrompt, enableTools = false, onProgress = null) {
+async function callGroqWithToolsFallback(systemPrompt, history, userPrompt, enableTools = false, onProgress = null, context = {}) {
   if (!GROQ_API_KEY) return { ok: false, error: "Sin GROQ_API_KEY" };
   const groqModels = GROQ_TOOL_MODELS;
   let lastError = "";
@@ -3389,7 +3435,7 @@ async function callGroqWithToolsFallback(systemPrompt, history, userPrompt, enab
             } catch (_) {
               fnArgs = {};
             }
-            const toolResult = await executeCloudToolCall(fnName, fnArgs);
+            const toolResult = await executeCloudToolCall(fnName, fnArgs, context);
             stepSummaries.push(String(toolResult));
             messages.push({
               role: "tool",
@@ -3401,23 +3447,29 @@ async function callGroqWithToolsFallback(systemPrompt, history, userPrompt, enab
           continue;
         }
 
-        // Guardias anti-alucinación unificadas (Modo No Molestar + Órdenes al portátil también en Groq)
+        // Guardias anti-alucinación unificadas (Modo No Molestar + Portátil + Finanzas/Recordatorios/WhatsApp también en Groq)
         if (enableTools) {
           const busyGuard = evaluateUnifiedBusyModeGuard(userPrompt, stepText, calledTools);
           if (busyGuard) {
             calledTools.add("set_busy_mode");
-            const busyRes = await executeCloudToolCall("set_busy_mode", busyGuard.args);
+            const busyRes = await executeCloudToolCall("set_busy_mode", busyGuard.args, context);
             return { ok: true, text: stepText || busyRes, model: `groq:${modelName}` };
           }
           const laptopGuard = evaluateUnifiedLaptopGuard(userPrompt, stepText, calledTools);
           if (laptopGuard?.autoExecute) {
             calledTools.add("execute_on_laptop");
-            const deskRes = await executeCloudToolCall("execute_on_laptop", laptopGuard.autoExecute.args);
-            return { ok: true, text: stepText || deskRes, model: `groq:${modelName}` };
+            const deskRes = await executeCloudToolCall("execute_on_laptop", laptopGuard.autoExecute.args, context);
+            return { ok: true, text: context?.jid === "mobile_app" ? deskRes : stepText || deskRes, model: `groq:${modelName}` };
           }
           if (laptopGuard?.needsRetry && step < 3) {
             messages.push({ role: "assistant", content: stepText });
             messages.push({ role: "user", content: laptopGuard.hint });
+            continue;
+          }
+          const actionHint = evaluateUnifiedActionRetryHint(userPrompt, stepText, calledTools);
+          if (actionHint && step < 3) {
+            messages.push({ role: "assistant", content: stepText });
+            messages.push({ role: "user", content: actionHint });
             continue;
           }
         }
@@ -3440,7 +3492,8 @@ async function callGeminiWithFallback(
   geminiContents,
   enableTools = false,
   onProgress = null,
-  userPromptText = ""
+  userPromptText = "",
+  context = {}
 ) {
   if (!GEMINI_API_KEY) return { ok: false, error: "Sin GEMINI_API_KEY" };
   const hasInlineMedia = geminiContents.some((c) => Array.isArray(c?.parts) && c.parts.some((p) => p?.inlineData));
@@ -3497,7 +3550,7 @@ async function callGeminiWithFallback(
           const toolResponseParts = [];
           for (const fc of fnCalls) {
             calledTools.add(fc.name);
-            const toolResult = await executeCloudToolCall(fc.name, fc.args || {});
+            const toolResult = await executeCloudToolCall(fc.name, fc.args || {}, context);
             toolResponseParts.push({
               functionResponse: { name: fc.name, response: { result: toolResult } },
             });
@@ -3987,6 +4040,7 @@ async function searchWebLive(query) {
 
 // --- CEREBRO CONVERSACIONAL DE LILA EN LA NUBE (SOPORTA TEXTO, NOTAS DE VOZ E IMÁGENES MULTIMODALES) ---
 async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, onProgress = null, inlineMedia = null) {
+  ensureBusyModeFresh();
   const { dateStr, timeStr, readable } = getColombiaNowParts();
   const locStr = cloudState.currentLocation?.placeName
     ? `Ubicación conocida del Señor Carlos: ${cloudState.currentLocation.placeName}.`
@@ -4062,7 +4116,7 @@ async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, on
     { role: "user", parts: userParts },
   ];
 
-  const gemRes = await callGeminiWithFallback(systemPrompt, geminiContents, allowTools, onProgress, userPrompt);
+  const gemRes = await callGeminiWithFallback(systemPrompt, geminiContents, allowTools, onProgress, userPrompt, { jid });
   if (gemRes.ok && gemRes.text) {
     if (jid !== "routine") {
       history.push({ role: "user", text: userPrompt });
@@ -4074,8 +4128,13 @@ async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, on
     return gemRes.text;
   }
 
+  // Nunca caer a Groq solo-texto si el usuario adjuntó una imagen/foto (evita alucinar contenido visual)
+  if (inlineMedia && inlineMedia.data) {
+    return "Señor Carlos, el motor de visión de imágenes (Gemini) está temporalmente saturado. Intente enviarme la imagen nuevamente en unos segundos.";
+  }
+
   if (GROQ_API_KEY) {
-    const groqRes = await callGroqWithToolsFallback(systemPrompt, history, userPrompt, allowTools, onProgress);
+    const groqRes = await callGroqWithToolsFallback(systemPrompt, history, userPrompt, allowTools, onProgress, { jid });
     if (groqRes.ok && groqRes.text) {
       if (jid !== "routine") {
         history.push({ role: "user", text: userPrompt });
@@ -4953,7 +5012,10 @@ function isTimeWithinMinutesWindow(targetHHMM, currentHHMM, maxWindowMinutes = 3
 // --- EVALUADOR DE RUTINAS, BRIEFING MATUTINO Y RECORDATORIOS ESCALONADOS (Evita horas pasadas) ---
 let isEvaluatingSchedules = false;
 async function evaluateSchedules() {
-  if (connectionStatus !== "connected" || !sock || isEvaluatingSchedules) return;
+  ensureBusyModeFresh();
+  const hasWa = connectionStatus === "connected" && Boolean(sock);
+  const hasTg = Boolean(TELEGRAM_BOT_TOKEN && cloudState.telegramChatId);
+  if ((!hasWa && !hasTg) || isEvaluatingSchedules) return;
   isEvaluatingSchedules = true;
   try {
     const { dateStr: todayStr, timeStr: currentHHMM } = getColombiaNowParts();
@@ -4963,19 +5025,34 @@ async function evaluateSchedules() {
       cloudState.lastMorningBriefingDate !== todayStr &&
       isTimeWithinMinutesWindow("07:05", currentHHMM, 35)
     ) {
-      const notifyJid = getOwnerNotificationJid();
-      if (notifyJid) {
-        cloudState.lastMorningBriefingDate = todayStr;
-        saveCloudState();
+      const notifyJid = hasWa ? getOwnerNotificationJid() : null;
+      if (notifyJid || hasTg) {
         try {
           const briefingText = await generateMorningBriefing();
-          await safeSendMessage(notifyJid, { text: briefingText });
-          if (cloudState.telegramChatId) {
-            await sendTelegramMessage(cloudState.telegramChatId, briefingText);
+          let sentAny = false;
+          if (notifyJid) {
+            try {
+              await safeSendMessage(notifyJid, { text: briefingText });
+              sentAny = true;
+            } catch (waErr) {
+              console.error("[LILA] Error enviando Briefing por WhatsApp:", waErr.message);
+            }
           }
-          console.log(`[LILA] ☀️ Informe Ejecutivo Matutino enviado al grupo LILA (${todayStr}).`);
+          if (hasTg) {
+            try {
+              await sendTelegramMessage(cloudState.telegramChatId, briefingText);
+              sentAny = true;
+            } catch (tgErr) {
+              console.error("[LILA] Error enviando Briefing por Telegram:", tgErr.message);
+            }
+          }
+          if (sentAny) {
+            cloudState.lastMorningBriefingDate = todayStr;
+            saveCloudState();
+            console.log(`[LILA] ☀️ Informe Ejecutivo Matutino enviado (${todayStr}).`);
+          }
         } catch (bErr) {
-          console.error("[LILA] Error enviando Informe Matutino:", bErr.message);
+          console.error("[LILA] Error generando Informe Matutino:", bErr.message);
         }
       }
     }
@@ -5020,10 +5097,24 @@ async function evaluateSchedules() {
         }
 
         try {
-          await safeSendMessage(jid, { text: finalMessage }, { ensureFreshSession: !isOwnerNotification });
-          if (isOwnerNotification && cloudState.telegramChatId) {
-            await sendTelegramMessage(cloudState.telegramChatId, finalMessage);
+          let delivered = false;
+          if (hasWa && jid) {
+            try {
+              await safeSendMessage(jid, { text: finalMessage }, { ensureFreshSession: !isOwnerNotification });
+              delivered = true;
+            } catch (waErr) {
+              console.error("Error enviando rutina por WhatsApp:", waErr.message);
+            }
           }
+          if (isOwnerNotification && hasTg) {
+            try {
+              await sendTelegramMessage(cloudState.telegramChatId, finalMessage);
+              delivered = true;
+            } catch (tgErr) {
+              console.error("Error enviando rutina por Telegram:", tgErr.message);
+            }
+          }
+          if (!delivered) continue;
           item.lastSentDate = todayStr;
           if (item.nextRunExtraNote) {
             item.nextRunExtraNote = null;
@@ -5142,12 +5233,14 @@ function classifyIncomingEmail({ from = "", subject = "", snippet = "", account 
 
 // Vigía proactivo de Gmail en la nube (Filtra spam con 0 tokens, extrae OTP, registra finanzas y avisa al grupo LILA)
 async function pollGmailProactively() {
-  if (connectionStatus !== "connected" || !sock) return;
-  if (!cloudState.lilaNotificationGroupJid) {
+  const hasWa = connectionStatus === "connected" && Boolean(sock);
+  const hasTg = Boolean(TELEGRAM_BOT_TOKEN && cloudState.telegramChatId);
+  if (!hasWa && !hasTg) return;
+  if (hasWa && !cloudState.lilaNotificationGroupJid) {
     await syncWhatsAppGroups();
   }
-  const notifyJid = getOwnerNotificationJid();
-  if (!notifyJid) return;
+  const notifyJid = hasWa ? getOwnerNotificationJid() : null;
+  if (!notifyJid && !hasTg) return;
 
   const accounts = [];
   const pCreds = resolveGmailAccountCreds("Personal");
@@ -5219,9 +5312,19 @@ async function pollGmailProactively() {
               ? `\n💰 *Registrado en Finanzas:* ${classification.financeData.type.toUpperCase()} de ${classification.financeData.amount}`
               : "";
             const alertText = `📧 *Nuevo Correo (${accName})*\n*De:* ${email.from}\n*Asunto:* ${email.subject}${otpLine}${finLine}\n\n🤖 *LILA:* ${summary}`;
-            await safeSendMessage(notifyJid, { text: alertText });
-            if (cloudState.telegramChatId) {
-              await sendTelegramMessage(cloudState.telegramChatId, alertText);
+            if (notifyJid) {
+              try {
+                await safeSendMessage(notifyJid, { text: alertText });
+              } catch (waMailErr) {
+                console.error("[LILA Gmail] Error enviando alerta a WhatsApp:", waMailErr.message);
+              }
+            }
+            if (hasTg) {
+              try {
+                await sendTelegramMessage(cloudState.telegramChatId, alertText);
+              } catch (tgMailErr) {
+                console.error("[LILA Gmail] Error enviando alerta a Telegram:", tgMailErr.message);
+              }
             }
           }
         }
@@ -5326,6 +5429,7 @@ app.get("/ping", async (req, res) => {
 
 // Endpoint ultra-liviano (~25 bytes) para que LILA Desk consulte comandos remotos y Modo No Molestar sin gastar ancho de banda en Render
 app.get("/desk-poll", requireAuth, (req, res) => {
+  ensureBusyModeFresh();
   lastDeskSeenAt = Date.now();
   const nowMs = Date.now();
   const validCmds = [];
@@ -5431,8 +5535,20 @@ app.get("/messages", requireAuth, (req, res) => {
 });
 
 // Sincronización bidireccional LILA Desk ↔ LILA Server (Contactos, Agenda, Modo No Molestar y Control Remoto)
+function drainValidPendingDeskCommands() {
+  const nowMs = Date.now();
+  const valid = [];
+  while (pendingDeskCommands.length > 0) {
+    const c = pendingDeskCommands.shift();
+    if (!c?.expiresAt || c.expiresAt > nowMs) valid.push(c);
+  }
+  return valid;
+}
+
 app.get("/sync", requireAuth, (req, res) => {
-  const commandsToDeliver = pendingDeskCommands.splice(0, pendingDeskCommands.length);
+  ensureBusyModeFresh();
+  lastDeskSeenAt = Date.now();
+  const commandsToDeliver = drainValidPendingDeskCommands();
   res.json({
     ok: true,
     schedules: schedules.filter((s) => s.active),
@@ -5447,6 +5563,8 @@ app.get("/sync", requireAuth, (req, res) => {
 
 app.post("/sync", requireAuth, (req, res) => {
   try {
+    ensureBusyModeFresh();
+    lastDeskSeenAt = Date.now();
     const { contacts, gmailOAuth, location, agendaTasks } = req.body || {};
     if (contacts && typeof contacts === "object") {
       for (const [k, v] of Object.entries(contacts)) {
@@ -5471,7 +5589,7 @@ app.post("/sync", requireAuth, (req, res) => {
       }
     }
     saveCloudState();
-    const commandsToDeliver = pendingDeskCommands.splice(0, pendingDeskCommands.length);
+    const commandsToDeliver = drainValidPendingDeskCommands();
     res.json({
       ok: true,
       schedules: schedules.filter((s) => s.active),
@@ -5705,6 +5823,51 @@ async function sendTelegramMessage(chatId, text) {
   }
 }
 
+async function downloadTelegramFileBuffer(fileId) {
+  if (!TELEGRAM_BOT_TOKEN || !fileId) return null;
+  const infoRes = await fetchWithTimeout(
+    `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getFile?file_id=${encodeURIComponent(fileId)}`,
+    {},
+    12000
+  );
+  if (!infoRes.ok) return null;
+  const infoData = await infoRes.json();
+  const filePath = infoData?.result?.file_path;
+  if (!filePath) return null;
+  const dlRes = await fetchWithTimeout(
+    `https://api.telegram.org/file/bot${TELEGRAM_BOT_TOKEN}/${filePath}`,
+    {},
+    20000
+  );
+  if (!dlRes.ok) return null;
+  const arrBuf = await dlRes.arrayBuffer();
+  return Buffer.from(arrBuf);
+}
+
+async function transcribeRawAudioBuffer(audioBuffer, mimeType = "audio/ogg") {
+  if (!audioBuffer || audioBuffer.length === 0) return null;
+  if (GROQ_API_KEY && typeof FormData !== "undefined" && typeof Blob !== "undefined") {
+    try {
+      const form = new FormData();
+      form.append("file", new Blob([audioBuffer], { type: mimeType }), "tg_voice.ogg");
+      form.append("model", "whisper-large-v3-turbo");
+      form.append("language", "es");
+      form.append("response_format", "json");
+      const res = await fetchWithTimeout(
+        "https://api.groq.com/openai/v1/audio/transcriptions",
+        { method: "POST", headers: { Authorization: `Bearer ${GROQ_API_KEY}` }, body: form },
+        15000
+      );
+      if (res.ok) {
+        const d = await res.json();
+        const t = String(d?.text || "").trim();
+        if (t) return t;
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
 async function pollTelegramUpdates() {
   if (!TELEGRAM_BOT_TOKEN) return;
   try {
@@ -5715,20 +5878,71 @@ async function pollTelegramUpdates() {
     );
     if (res.ok) {
       const data = await res.json();
+      const envOwnerChatId = String(process.env.TELEGRAM_OWNER_CHAT_ID || "").trim();
       for (const update of data.result || []) {
         telegramOffset = update.update_id + 1;
         const msg = update.message;
-        if (!msg?.text) continue;
+        if (!msg || !msg.chat?.id) continue;
         const chatId = msg.chat.id;
-        if (cloudState.telegramChatId !== chatId) {
-          cloudState.telegramChatId = chatId;
-          saveCloudState();
+        const chatIdStr = String(chatId);
+        const textBody = String(msg.text || msg.caption || "").trim();
+
+        // --- CANDADO DE SEGURIDAD TELEGRAM: solo el Señor Carlos puede usar este bot ---
+        const authorizedId = envOwnerChatId || (cloudState.telegramChatId ? String(cloudState.telegramChatId) : "");
+        const linkMatch = textBody.match(/^\/vincular\s+(\S+)/i);
+        if (linkMatch) {
+          if (LILA_SECRET_KEY && linkMatch[1].trim() === LILA_SECRET_KEY) {
+            cloudState.telegramChatId = chatId;
+            saveCloudState(true);
+            await sendTelegramMessage(chatId, "🔐 Canal de Telegram vinculado y protegido exclusivamente para el Señor Carlos.");
+          } else {
+            await sendTelegramMessage(chatId, "🔒 Clave incorrecta. Acceso denegado.");
+          }
+          continue;
         }
-        const rawText = msg.text.replace(/^\/start\s*/i, "").replace(/^lila[,:\s]*/i, "").trim() || "Hola Lila";
+        if (authorizedId && chatIdStr !== authorizedId) {
+          console.warn(`[LILA Telegram] 🚫 Intento de acceso no autorizado bloqueado (chatId=${chatIdStr}).`);
+          await sendTelegramMessage(chatId, "🔒 Acceso restringido. Este asistente es privado.");
+          continue;
+        }
+        if (!authorizedId) {
+          // Primer arranque sin dueño registrado: vincular solo una vez o exigir /vincular si hay clave
+          cloudState.telegramChatId = chatId;
+          saveCloudState(true);
+        }
+
+        let promptText = textBody;
+        let inlineMedia = null;
+
+        // Soporte de notas de voz en Telegram (Groq Whisper)
+        const voiceObj = msg.voice || msg.audio;
+        if (voiceObj?.file_id) {
+          const buf = await downloadTelegramFileBuffer(voiceObj.file_id);
+          const transcript = await transcribeRawAudioBuffer(buf, voiceObj.mime_type || "audio/ogg");
+          if (!transcript) {
+            await sendTelegramMessage(chatId, "🤖 LILA: No logré transcribir esa nota de voz, Señor Carlos. ¿Puede repetirla?");
+            continue;
+          }
+          promptText = transcript;
+        }
+
+        // Soporte de fotos en Telegram (Gemini Vision)
+        if (Array.isArray(msg.photo) && msg.photo.length > 0) {
+          const bestPhoto = msg.photo[msg.photo.length - 1];
+          const imgBuf = await downloadTelegramFileBuffer(bestPhoto.file_id);
+          if (imgBuf && imgBuf.length <= 4 * 1024 * 1024) {
+            inlineMedia = { mimeType: "image/jpeg", data: imgBuf.toString("base64") };
+            if (!promptText) promptText = "Analiza esta imagen y dime qué información relevante contiene.";
+          }
+        }
+
+        if (!promptText && !inlineMedia) continue;
+
+        const rawText = promptText.replace(/^\/start\s*/i, "").replace(/^lila[,:\s]*/i, "").trim() || "Hola Lila";
         const sendInterm = async (partial) => {
           if (partial && partial.trim()) await sendTelegramMessage(chatId, `🤖 LILA: ${partial.trim()}`);
         };
-        const reply = await askLilaCloudAI(rawText, `tg_${chatId}`, true, sendInterm);
+        const reply = await askLilaCloudAI(rawText, `tg_${chatId}`, true, sendInterm, inlineMedia);
         if (reply && reply.trim()) {
           await sendTelegramMessage(chatId, `🤖 LILA: ${reply.trim()}`);
         }
@@ -5776,6 +5990,7 @@ registerMobileApiV1Routes(app, {
   askLilaCloudAI,
   executeCloudToolCall,
   dispatchDeskCommandAndWait,
+  ensureBusyModeFresh,
 });
 
 const PUBLIC_PWA_DIR = path.join(__dirname, "public");

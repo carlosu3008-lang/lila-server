@@ -10,6 +10,7 @@
   let isRecording = false;
   let busySending = false;
   let laptopActionBusy = false;
+  let pendingVolumeLevel = null;
   let wakeLockSentinel = null;
   let activeSpeakBtn = null;
 
@@ -149,6 +150,31 @@
     return data;
   }
 
+  async function copyToClipboard(text) {
+    const clean = String(text || "").trim();
+    if (!clean) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(clean);
+        showToast("Copiado al portapapeles 📋", 1700);
+        return;
+      }
+    } catch (_) {}
+    const ta = document.createElement("textarea");
+    ta.value = clean;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      showToast("Copiado al portapapeles 📋", 1700);
+    } catch (_) {
+      showToast("No se pudo copiar.");
+    }
+    ta.remove();
+  }
+
   function appendMessage(role, text) {
     const div = document.createElement("div");
     div.className = `msg ${role}`;
@@ -158,6 +184,9 @@
 
     let speakBtn = null;
     if (role === "assistant" && text) {
+      const actionsRow = document.createElement("div");
+      actionsRow.className = "msg-actions-row";
+
       speakBtn = document.createElement("button");
       speakBtn.type = "button";
       speakBtn.className = "msg-speak-btn";
@@ -169,7 +198,16 @@
           speakText(text, speakBtn);
         }
       });
-      div.appendChild(speakBtn);
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "msg-speak-btn";
+      copyBtn.textContent = "📋 Copiar";
+      copyBtn.addEventListener("click", () => copyToClipboard(text));
+
+      actionsRow.appendChild(speakBtn);
+      actionsRow.appendChild(copyBtn);
+      div.appendChild(actionsRow);
     }
     chatMessages.appendChild(div);
     chatMessages.scrollTop = chatMessages.scrollHeight;
@@ -262,10 +300,11 @@
         for (const t of agenda) {
           const row = document.createElement("div");
           row.className = "list-row";
+          const overdueTag = t.overdue ? ` · <span class="warn-text">⚠️ Vencida</span>` : "";
           row.innerHTML = `
             <div class="list-main">
               <div class="list-title">${escapeHtml(t.title)}</div>
-              <div class="list-sub">📅 ${escapeHtml(t.dueDate)} · ${escapeHtml(t.dueTime || "07:00")}</div>
+              <div class="list-sub">📅 ${escapeHtml(t.dueDate)} · ${escapeHtml(t.dueTime || "07:00")}${overdueTag}</div>
             </div>
             <button class="mini-action" data-complete-task="${escapeHtml(t.id)}">✓ Listo</button>
           `;
@@ -374,22 +413,55 @@
     showToast("Estado actualizado", 1500);
   });
 
-  // Imagen adjunta
+  // Imagen adjunta con compresión automática en <canvas> (evita HTTP 413 en fotos de cámara de 10 MB)
+  async function compressImageFile(file, maxSide = 1400, quality = 0.78) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error("No se pudo leer la imagen."));
+      reader.onload = () => {
+        const img = new Image();
+        img.onerror = () => resolve({ base64: String(reader.result || ""), mime: file.type || "image/jpeg" });
+        img.onload = () => {
+          try {
+            let { width, height } = img;
+            if (width > maxSide || height > maxSide) {
+              const scale = maxSide / Math.max(width, height);
+              width = Math.round(width * scale);
+              height = Math.round(height * scale);
+            }
+            const canvas = document.createElement("canvas");
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext("2d");
+            ctx.drawImage(img, 0, 0, width, height);
+            const dataUrl = canvas.toDataURL("image/jpeg", quality);
+            resolve({ base64: dataUrl, mime: "image/jpeg" });
+          } catch (_) {
+            resolve({ base64: String(reader.result || ""), mime: file.type || "image/jpeg" });
+          }
+        };
+        img.src = String(reader.result || "");
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
   attachBtn.addEventListener("click", () => imageFileInput.click());
-  imageFileInput.addEventListener("change", () => {
+  imageFileInput.addEventListener("change", async () => {
     const file = imageFileInput.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
+    try {
+      const compressed = await compressImageFile(file);
       pendingImage = {
-        base64: String(reader.result || ""),
-        mime: file.type || "image/jpeg",
+        base64: compressed.base64,
+        mime: compressed.mime,
         name: file.name || "imagen.jpg",
       };
-      imagePreviewName.textContent = `📷 ${pendingImage.name}`;
+      imagePreviewName.textContent = `📷 ${pendingImage.name} (optimizada)`;
       imagePreviewBar.hidden = false;
-    };
-    reader.readAsDataURL(file);
+    } catch (err) {
+      showToast(err.message);
+    }
   });
   imageClearBtn.addEventListener("click", () => {
     pendingImage = null;
@@ -450,21 +522,29 @@
       return;
     }
 
+    let stream = null;
+    let recSafetyTimer = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mimeType = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "audio/mp4";
-      mediaRecorder = new MediaRecorder(stream, { mimeType });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm")
+        ? "audio/webm"
+        : MediaRecorder.isTypeSupported("audio/mp4")
+        ? "audio/mp4"
+        : "";
+      mediaRecorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
       audioChunks = [];
       mediaRecorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) audioChunks.push(ev.data);
       };
       mediaRecorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
+        clearTimeout(recSafetyTimer);
+        if (stream) stream.getTracks().forEach((t) => t.stop());
         isRecording = false;
         micBtn.classList.remove("recording");
         micBtn.textContent = "🎤";
 
-        const blob = new Blob(audioChunks, { type: mimeType });
+        const finalMime = mimeType || mediaRecorder.mimeType || "audio/webm";
+        const blob = new Blob(audioChunks, { type: finalMime });
         if (blob.size < 400) {
           showToast("Audio muy corto, intente de nuevo.");
           return;
@@ -477,7 +557,7 @@
           try {
             const res = await apiFetch("/api/v1/voice", {
               method: "POST",
-              body: JSON.stringify({ audioBase64: String(reader.result || ""), mimeType }),
+              body: JSON.stringify({ audioBase64: String(reader.result || ""), mimeType: finalMime }),
             });
             noteEl.remove();
             appendMessage("user", `🎙️ ${res.transcript}`);
@@ -498,9 +578,19 @@
       isRecording = true;
       micBtn.classList.add("recording");
       micBtn.textContent = "⏹️";
+      recSafetyTimer = setTimeout(() => {
+        if (isRecording && mediaRecorder && mediaRecorder.state === "recording") {
+          mediaRecorder.stop();
+        }
+      }, 90000);
       showToast("Grabando... toque ⏹️ para enviar", 2200);
     } catch (err) {
-      showToast("Permiso de micrófono denegado.");
+      clearTimeout(recSafetyTimer);
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      isRecording = false;
+      micBtn.classList.remove("recording");
+      micBtn.textContent = "🎤";
+      showToast("No se pudo iniciar el micrófono.");
     }
   });
 
@@ -534,9 +624,14 @@
     }
   });
 
-  // Control del Portátil y Multimedia (1 toque anti-lag + resultado en vivo + confirmación en energía)
+  // Control del Portátil y Multimedia (1 toque anti-lag + último volumen siempre garantizado)
   async function sendLaptopAction(payload, isPower = false) {
-    if (laptopActionBusy) return;
+    if (laptopActionBusy) {
+      if (payload.action === "set_volume" && typeof payload.level === "number") {
+        pendingVolumeLevel = payload.level;
+      }
+      return;
+    }
     laptopActionBusy = true;
     if (deskLiveResult) {
       deskLiveResult.hidden = false;
@@ -553,7 +648,12 @@
         deskLiveResult.textContent = `💻 ${liveMsg}`;
       }
       const mPct = String(liveMsg).match(/(\d{1,3})\s*%/);
-      if (mPct && $("vol-slider") && (payload.action === "vol_up" || payload.action === "vol_down" || payload.action === "set_volume")) {
+      if (
+        mPct &&
+        pendingVolumeLevel === null &&
+        $("vol-slider") &&
+        (payload.action === "vol_up" || payload.action === "vol_down" || payload.action === "set_volume")
+      ) {
         const pct = Math.max(0, Math.min(100, parseInt(mPct[1], 10)));
         $("vol-slider").value = String(pct);
         $("vol-slider-val").textContent = `${pct}%`;
@@ -567,6 +667,11 @@
       showToast(err.message, 3200);
     } finally {
       laptopActionBusy = false;
+      if (pendingVolumeLevel !== null) {
+        const nextLvl = pendingVolumeLevel;
+        pendingVolumeLevel = null;
+        sendLaptopAction({ action: "set_volume", level: nextLvl }, false);
+      }
     }
   }
 

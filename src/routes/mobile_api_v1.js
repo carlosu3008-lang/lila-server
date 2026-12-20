@@ -104,6 +104,7 @@ function registerMobileApiV1Routes(app, deps) {
     askLilaCloudAI,
     executeCloudToolCall,
     dispatchDeskCommandAndWait,
+    ensureBusyModeFresh,
   } = deps;
 
   function checkAuth(req, res) {
@@ -134,20 +135,22 @@ function registerMobileApiV1Routes(app, deps) {
   app.get("/api/v1/dashboard", async (req, res) => {
     if (!checkAuth(req, res)) return;
     try {
+      if (typeof ensureBusyModeFresh === "function") ensureBusyModeFresh();
       const st = getCloudState() || {};
       const sys = getSystemStatus();
       const desk = getDeskStatusInfo();
       const { dateStr, timeStr, readable } = getColombiaNowParts();
 
-      // Modo No Molestar
+      // Modo No Molestar (usa untilTimestamp real)
       const bm = st.busyMode || {};
+      const untilMs = Number(bm.untilTimestamp || 0);
       let minutesRemaining = null;
-      if (bm.active && bm.until) {
-        const diffMs = new Date(bm.until).getTime() - Date.now();
+      if (bm.active && untilMs > 0) {
+        const diffMs = untilMs - Date.now();
         minutesRemaining = diffMs > 0 ? Math.ceil(diffMs / 60000) : 0;
       }
 
-      // Agenda pendiente
+      // Agenda pendiente (marcando explícitamente las tareas vencidas)
       const rawTasks = Array.isArray(st.agendaTasks) ? st.agendaTasks : [];
       const agenda = rawTasks
         .filter((t) => t && !t.completed)
@@ -159,6 +162,7 @@ function registerMobileApiV1Routes(app, deps) {
           dueDate: t.dueDate,
           dueTime: t.dueTime || "07:00",
           notes: t.notes || "",
+          overdue: Boolean(t.dueDate && String(t.dueDate) < dateStr),
         }));
 
       // Rutinas activas
@@ -177,7 +181,7 @@ function registerMobileApiV1Routes(app, deps) {
           pauseUntil: s.pauseUntil || null,
         }));
 
-      // Finanzas del mes actual (consulta ligera a MongoDB)
+      // Finanzas del mes actual (reconoce 'ingreso' e 'income' sin truncar totales)
       const monthPrefix = String(dateStr || "").slice(0, 7); // YYYY-MM
       let finances = { month: monthPrefix, income: 0, expense: 0, balance: 0, count: 0, recent: [] };
       const { connected, db } = getMongo();
@@ -187,13 +191,14 @@ function registerMobileApiV1Routes(app, deps) {
             .collection("finances")
             .find({ dateStr: { $regex: `^${monthPrefix}` } })
             .sort({ timestamp: -1, _id: -1 })
-            .limit(40)
+            .limit(250)
             .toArray();
           let income = 0;
           let expense = 0;
           for (const d of docs) {
             const val = Number(d.numericAmount || d.amount || 0);
-            if (String(d.type || "").toLowerCase() === "income") income += val;
+            const isIncome = /^(ingreso|income|recibido|abono|entrada)$/i.test(String(d.type || "").trim());
+            if (isIncome) income += val;
             else expense += val;
           }
           finances = {
@@ -202,13 +207,16 @@ function registerMobileApiV1Routes(app, deps) {
             expense,
             balance: income - expense,
             count: docs.length,
-            recent: docs.slice(0, 8).map((d) => ({
-              id: String(d._id || ""),
-              type: String(d.type || "expense").toLowerCase(),
-              amount: Number(d.numericAmount || d.amount || 0),
-              description: d.description || d.merchant || "Movimiento",
-              dateStr: d.dateStr || "",
-            })),
+            recent: docs.slice(0, 8).map((d) => {
+              const isIncome = /^(ingreso|income|recibido|abono|entrada)$/i.test(String(d.type || "").trim());
+              return {
+                id: String(d._id || ""),
+                type: isIncome ? "income" : "expense",
+                amount: Number(d.numericAmount || d.amount || 0),
+                description: d.description || d.merchant || "Movimiento",
+                dateStr: d.dateStr || "",
+              };
+            }),
           };
         } catch (_) {}
       }
@@ -230,7 +238,7 @@ function registerMobileApiV1Routes(app, deps) {
         busyMode: {
           active: Boolean(bm.active),
           reason: bm.reason || "",
-          until: bm.until || null,
+          until: untilMs > 0 ? new Date(untilMs).toISOString() : null,
           minutesRemaining,
           handledCount: Number(bm.handledCount || 0),
         },
@@ -262,7 +270,7 @@ function registerMobileApiV1Routes(app, deps) {
     const { connected, db } = getMongo();
     if (connected && db) {
       try {
-        await db.collection("chat_histories").deleteOne({ jid: MOBILE_JID });
+        await db.collection("chat_history_cache").deleteOne({ jid: MOBILE_JID });
       } catch (_) {}
     }
     return res.json({ ok: true, cleared: true });
@@ -278,6 +286,9 @@ function registerMobileApiV1Routes(app, deps) {
 
       if (!message && !imageBase64) {
         return res.status(400).json({ ok: false, error: "Envíe un mensaje o una imagen." });
+      }
+      if (imageBase64 && imageBase64.length > 4.2 * 1024 * 1024) {
+        return res.status(400).json({ ok: false, error: "Imagen demasiado grande (máx. 3 MB)." });
       }
 
       const inlineMedia = imageBase64
@@ -442,12 +453,17 @@ function registerMobileApiV1Routes(app, deps) {
     try {
       const amount = Number(req.body?.amount || 0);
       const description = String(req.body?.description || "").trim();
-      const type = String(req.body?.type || "expense").trim().toLowerCase() === "income" ? "income" : "expense";
+      const rawType = String(req.body?.type || "expense").trim().toLowerCase();
+      const isIncome = rawType === "income" || rawType === "ingreso";
       if (!amount || amount <= 0 || !description) {
         return res.status(400).json({ ok: false, error: "Indique un monto válido y una descripción." });
       }
-      const message = await executeCloudToolCall("record_finance_transaction", { amount, description, type });
-      return res.json({ ok: true, amount, description, type, message });
+      const message = await executeCloudToolCall("record_finance_transaction", {
+        amount,
+        description,
+        type: isIncome ? "ingreso" : "gasto",
+      });
+      return res.json({ ok: true, amount, description, type: isIncome ? "income" : "expense", message });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
     }

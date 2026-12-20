@@ -59,18 +59,27 @@ function buildNext14DaysCalendar(dateStr) {
  */
 function evaluateUnifiedBusyModeGuard(userPromptText, stepText, calledTools) {
   if (calledTools && calledTools.has("set_busy_mode")) return null;
-  const u = String(userPromptText || "");
-  const s = String(stepText || "");
+  const u = String(userPromptText || "").trim();
+  const s = String(stepText || "").trim();
 
-  const claimedBusyMode =
-    /(?:modo\s+(?:no\s+molestar|ocupado).*(?:activad[oa]|desactivad[oa]|encendid[oa]|apagad[oa]|list[oa]|habilitad[oa])|(?:he\s+activado|activ[eé]|activar[eé]|voy\s+a\s+activar|te\s+activo|qued[oó]\s+activ[oa]|pongo|he\s+desactivado|desactiv[eé]|desactivar[eé]|quit[eé])\s+(?:el\s+)?modo\s+(?:no\s+molestar|ocupado))/i.test(
+  // Nunca forzar cambio de Modo No Molestar si el usuario solo hizo una pregunta o dijo "no actives..."
+  const isUserQuestionOrNegation =
+    /[¿?]/.test(u) ||
+    /^(?:por\s*qu[eé]|c[oó]mo|cu[aá]ndo|est[aá]|sigue|a[uú]n)\b/i.test(u) ||
+    /\bno\s+(?:actives|enciendas|pongas|desactives|apagues)\b/i.test(u);
+
+  const modelClaimedChange =
+    /(?:(?:he\s+activado|activ[eé]|activar[eé]|voy\s+a\s+activar|te\s+activo|qued[oó]\s+activ[oa]|he\s+desactivado|desactiv[eé]|desactivar[eé]|quit[eé])\s+(?:el\s+)?modo\s+(?:no\s+molestar|ocupado)|modo\s+(?:no\s+molestar|ocupado)\s+(?:ha\s+sido\s+)?(?:activado|desactivado)\s+(?:exitosamente|correctamente))/i.test(
       s
-    ) ||
+    );
+
+  const userCommandedChange =
+    !isUserQuestionOrNegation &&
     /\b(?:activa|prende|pon|habilita|desactiva|apaga|quita)\b.*\b(?:modo\s+no\s+molestar|no\s+molestar|modo\s+ocupado)\b/i.test(
       u
     );
 
-  if (!claimedBusyMode) return null;
+  if (!modelClaimedChange && !userCommandedChange) return null;
 
   const wantsOff =
     /\b(?:desactiva|apaga|quita|termina|sal\s+de|cancela|he\s+desactivado|desactiv[eé])\b/i.test(`${u} ${s}`);
@@ -123,8 +132,8 @@ function evaluateUnifiedLaptopGuard(userPromptText, stepText, calledTools) {
 
   // No interferir si solo consultó si el portátil está encendido / en línea
   if (
-    calledTools &&
-    calledTools.has("check_laptop_status") &&
+    /[¿?]/.test(u) &&
+    /\b(?:encendido|prendido|en\s+linea|conectado|activo|online)\b/i.test(uNorm) &&
     !/(bloquea|captura|screenshot|pausa|reanuda|volumen|bateria|apaga|reinicia|suspende)/i.test(uNorm)
   ) {
     return null;
@@ -238,6 +247,103 @@ function deduplicateActiveSchedules(schedulesList, keywordFilter = "", dryRun = 
   };
 }
 
+/**
+ * Parseo seguro de montos en pesos colombianos (COP):
+ * - Soporta "20 mil", "1.500 mil", "50k"
+ * - Distingue decimales de 1-2 dígitos (",00" o ".00" como en "$20,000.00") de separadores de miles (".000")
+ *   para evitar inflaciones 100x.
+ */
+function parseColombianAmount(rawAmount) {
+  if (typeof rawAmount === "number" && !Number.isNaN(rawAmount)) return Math.round(rawAmount);
+  const str = String(rawAmount || "").trim().toLowerCase();
+  if (!str) return 0;
+
+  // Caso "1.500 mil" o "20 mil" o "15.5k"
+  const milMatch = str.match(/(\d+(?:[.,]\d{3})*(?:[.,]\d{1,2})?)\s*(mil|k)\b/i);
+  if (milMatch) {
+    let numStr = milMatch[1];
+    // Si tiene separador de miles (ej. "1.500"), quitar puntos de miles antes de multiplicar por 1000
+    if (/^\d{1,3}(?:\.\d{3})+$/.test(numStr)) {
+      numStr = numStr.replace(/\./g, "");
+    } else {
+      numStr = numStr.replace(",", ".");
+    }
+    const base = parseFloat(numStr);
+    if (!Number.isNaN(base)) return Math.round(base * 1000);
+  }
+
+  // Quitar símbolos de moneda/espacios conservando dígitos, puntos y comas
+  let numToken = str.replace(/[^\d.,]/g, "");
+  if (!numToken) return 0;
+
+  // Quitar centavos finales de 1-2 dígitos tras separador decimal (",00" o ".00" en "$20,000.00" o "$15000.50")
+  // Sin tocar miles colombianos de 3 dígitos (ej. "20.000" o "1.500.000")
+  numToken = numToken
+    .replace(/([.,]\d{3})[.,]\d{1,2}$/, "$1")
+    .replace(/^(\d+)[.,]\d{1,2}$/, "$1");
+
+  const digits = numToken.replace(/\D/g, "");
+  return digits ? parseInt(digits, 10) : 0;
+}
+
+/**
+ * Guardias anti-alucinación unificadas para finanzas, recordatorios y mensajes (para Groq y Gemini).
+ * Devuelve un string de pista de reintento o null si todo es consistente.
+ */
+function evaluateUnifiedActionRetryHint(userPromptText, stepText, calledTools) {
+  const s = String(stepText || "");
+  const u = String(userPromptText || "");
+  const tools = calledTools || new Set();
+
+  // 1. Finanzas: afirmó guardar gasto/ingreso sin llamar record_finance_transaction
+  const claimedFinanceSaved =
+    /(he\s+(?:registrado|anotado|guardado).*(?:gasto|ingreso|pago|transferencia|movimiento)|(?:gasto|ingreso|pago)\s+(?:registrado|anotado|guardado))/i.test(
+      s
+    );
+  if (
+    claimedFinanceSaved &&
+    !tools.has("record_finance_transaction") &&
+    !tools.has("get_finances_summary") &&
+    !tools.has("delete_or_edit_finance_transaction")
+  ) {
+    return "[SISTEMA: Afirmaste haber guardado un movimiento financiero pero aún NO has invocado 'record_finance_transaction'. Invócala AHORA MISMO con amount, description y type ('gasto' o 'ingreso').]";
+  }
+
+  // 2. Recordatorios: afirmó programar recordatorio con hora explícita sin llamar schedule_whatsapp_message / add_agenda_event
+  const isQueryingRoutines = /\b(?:qu[eé]\s+rutinas|hay\s+alg[uú]n\s+recordatorio|lista\s+(?:mis\s+|tus\s+)?rutinas|tareas\s+pendientes)\b/i.test(
+    u
+  );
+  const claimedReminderSet =
+    !isQueryingRoutines &&
+    /(he\s+programado|qued[oó]\s+programad[oa]|te\s+avisar[eé]\s+a\s+las|recordatorio\s+programado)/i.test(s) &&
+    /\b\d{1,2}(:\d{2})?\s*(?:a\.?\s*m\.?|p\.?\s*m\.?|de\s+la\s+(?:ma[ñn]ana|tarde|noche)|hrs?|horas)\b/i.test(s);
+  if (
+    claimedReminderSet &&
+    !tools.has("schedule_whatsapp_message") &&
+    !tools.has("add_agenda_event") &&
+    !tools.has("get_scheduled_routines") &&
+    !tools.has("get_pending_tasks")
+  ) {
+    return "[SISTEMA: Afirmaste haber programado un recordatorio pero aún NO invocaste 'schedule_whatsapp_message' ni 'add_agenda_event'. Invócala AHORA MISMO para que quede guardado realmente.]";
+  }
+
+  // 3. WhatsApp: afirmó haber enviado mensaje a un contacto sin llamar send_whatsapp_message ni start_delegated_conversation
+  const claimedWhatsAppSent =
+    /(?:he\s+enviado\s+(?:el\s+|un\s+)?mensaje|ya\s+le\s+(?:escrib[ií]|envi[eé]|mand[eé]|avis[eé])|mensaje\s+enviado\s+exitosamente)/i.test(
+      s
+    ) && !/correo|gmail|email|port[aá]til|equipo/i.test(s);
+  if (
+    claimedWhatsAppSent &&
+    !tools.has("send_whatsapp_message") &&
+    !tools.has("start_delegated_conversation") &&
+    !tools.has("schedule_whatsapp_message")
+  ) {
+    return "[SISTEMA: Afirmaste haber enviado un mensaje de WhatsApp pero aún NO has invocado 'send_whatsapp_message'. Invócala AHORA MISMO.]";
+  }
+
+  return null;
+}
+
 module.exports = {
   stripThinkingBlocks,
   convertGeminiSchemaToJsonSchema,
@@ -245,6 +351,8 @@ module.exports = {
   buildNext14DaysCalendar,
   evaluateUnifiedBusyModeGuard,
   evaluateUnifiedLaptopGuard,
+  evaluateUnifiedActionRetryHint,
   deduplicateActiveSchedules,
+  parseColombianAmount,
   normalizeForMatch,
 };
