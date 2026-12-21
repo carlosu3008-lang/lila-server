@@ -649,6 +649,10 @@
       }
       if (res.imageBase64 && $("desk-screenshot-img") && $("desk-screenshot-wrap")) {
         $("desk-screenshot-img").src = res.imageBase64;
+        if ($("desk-screenshot-dl")) {
+          $("desk-screenshot-dl").href = res.imageBase64;
+          $("desk-screenshot-dl").download = `captura_lila_${Date.now()}.jpg`;
+        }
         $("desk-screenshot-wrap").hidden = false;
       }
       const mPct = String(liveMsg).match(/(\d{1,3})\s*%/);
@@ -696,6 +700,25 @@
     screenshotCloseBtn.addEventListener("click", () => {
       $("desk-screenshot-wrap").hidden = true;
       if ($("desk-screenshot-img")) $("desk-screenshot-img").src = "";
+    });
+  }
+  const screenshotImgEl = $("desk-screenshot-img");
+  const lightboxEl = $("img-lightbox");
+  const lightboxPic = $("img-lightbox-pic");
+  const lightboxClose = $("img-lightbox-close");
+  if (screenshotImgEl && lightboxEl && lightboxPic) {
+    screenshotImgEl.addEventListener("click", () => {
+      if (!screenshotImgEl.src) return;
+      lightboxPic.src = screenshotImgEl.src;
+      lightboxEl.hidden = false;
+    });
+    const closeLb = () => {
+      lightboxEl.hidden = true;
+      lightboxPic.src = "";
+    };
+    if (lightboxClose) lightboxClose.addEventListener("click", closeLb);
+    lightboxEl.addEventListener("click", (ev) => {
+      if (ev.target === lightboxEl) closeLb();
     });
   }
 

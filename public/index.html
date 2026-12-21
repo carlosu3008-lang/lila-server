@@ -9,7 +9,7 @@
   <title>LILA — Centro de Control</title>
   <link rel="manifest" href="/app/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/app/icon.svg" />
-  <link rel="stylesheet" href="/app/styles.css?v=7" />
+  <link rel="stylesheet" href="/app/styles.css?v=8" />
 </head>
 <body>
   <!-- Pantalla de acceso seguro -->
@@ -34,7 +34,7 @@
       <div class="brand">
         <div class="orb-mini">L</div>
         <div>
-          <div class="brand-title">LILA <span style="font-size:10px;opacity:0.6;">v7</span></div>
+          <div class="brand-title">LILA <span style="font-size:10px;opacity:0.6;">v8</span></div>
           <div id="header-status" class="brand-sub">Conectando...</div>
         </div>
       </div>
@@ -119,8 +119,11 @@
           </div>
           <div id="desk-live-result" class="live-result-box" hidden></div>
           <div id="desk-screenshot-wrap" class="screenshot-wrap" hidden>
-            <img id="desk-screenshot-img" alt="Captura remota del portátil" />
-            <button id="desk-screenshot-close" type="button" class="mini-action full-width">Cerrar captura</button>
+            <img id="desk-screenshot-img" alt="Captura remota del portátil" title="Toque para ver en pantalla completa" />
+            <div class="row-gap">
+              <a id="desk-screenshot-dl" class="mini-action" download="captura_lila.jpg" style="text-align:center;text-decoration:none;flex:1;">⬇️ Guardar</a>
+              <button id="desk-screenshot-close" type="button" class="mini-action" style="flex:1;">Cerrar captura</button>
+            </div>
           </div>
           <div class="media-grid">
             <button class="action-btn" data-laptop="prev_track">⏮️ Anterior</button>
@@ -255,9 +258,15 @@
     </nav>
   </div>
 
+  <!-- Visor pantalla completa para capturas -->
+  <div id="img-lightbox" class="lightbox" hidden>
+    <img id="img-lightbox-pic" alt="Captura en pantalla completa" />
+    <button id="img-lightbox-close" type="button" class="btn-secondary">✕ Cerrar pantalla completa</button>
+  </div>
+
   <!-- Toast de notificación -->
   <div id="toast" class="toast" hidden></div>
 
-  <script src="/app/app.js?v=7"></script>
+  <script src="/app/app.js?v=8"></script>
 </body>
 </html>
