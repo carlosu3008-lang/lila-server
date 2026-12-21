@@ -1040,11 +1040,24 @@ function stripEmojisAndSymbols(str) {
 
 const PROTECTED_CONTACT_KEYS = new Set(["paula", "pechy", "mamá", "mama", "lila", "carlos", "señor carlos", "hermana"]);
 
-function learnContactEntry(rawName, rawJid, persist = false) {
+function canAssignContactJid(existingJid, nextJid, onlyIfMissing = false) {
+  if (!nextJid) return false;
+  if (!existingJid) return true;
+  if (onlyIfMissing) return false;
+  if (existingJid === nextJid) return false;
+  // Nunca degradar un número clásico (@s.whatsapp.net) ni un grupo (@g.us) a una dirección interna oculta (@lid)
+  if ((existingJid.endsWith("@s.whatsapp.net") || existingJid.endsWith("@g.us")) && nextJid.endsWith("@lid")) {
+    return false;
+  }
+  return true;
+}
+
+function learnContactEntry(rawName, rawJid, persist = false, options = {}) {
   if (!rawName || !rawJid) return false;
   const formattedJid = sanitizeAndFormatJid(rawJid);
   if (!formattedJid || formattedJid === "status@broadcast") return false;
 
+  const onlyIfMissing = Boolean(options?.onlyIfMissing);
   const cleanOriginal = String(rawName).toLowerCase().trim();
   const cleanAlphaCheck = stripEmojisAndSymbols(cleanOriginal);
   // Ignorar nombres de perfil que sean solo un punto ".", símbolos "i~" o emojis sin letras reales
@@ -1054,7 +1067,7 @@ function learnContactEntry(rawName, rawJid, persist = false) {
 
   let changed = false;
   if (!PROTECTED_CONTACT_KEYS.has(cleanOriginal) || !cloudState.learnedContacts[cleanOriginal]) {
-    if (cloudState.learnedContacts[cleanOriginal] !== formattedJid) {
+    if (canAssignContactJid(cloudState.learnedContacts[cleanOriginal], formattedJid, onlyIfMissing)) {
       cloudState.learnedContacts[cleanOriginal] = formattedJid;
       changed = true;
     }
@@ -1064,7 +1077,7 @@ function learnContactEntry(rawName, rawJid, persist = false) {
   if (!formattedJid.endsWith("@g.us")) {
     const cleanAlpha = stripEmojisAndSymbols(cleanOriginal);
     if (cleanAlpha && cleanAlpha.length >= 3 && !PROTECTED_CONTACT_KEYS.has(cleanAlpha)) {
-      if (cloudState.learnedContacts[cleanAlpha] !== formattedJid) {
+      if (canAssignContactJid(cloudState.learnedContacts[cleanAlpha], formattedJid, onlyIfMissing)) {
         cloudState.learnedContacts[cleanAlpha] = formattedJid;
         changed = true;
       }
@@ -4769,9 +4782,17 @@ async function startWhatsApp() {
         // Aprender automáticamente contactos de chats privados y participantes que escriben en grupos
         if (!msg.key.fromMe && pushName) {
           if (!isGroup && (remoteJid.endsWith("@s.whatsapp.net") || remoteJid.endsWith("@lid"))) {
-            learnContactEntry(pushName, remoteJid, true);
+            const preferredPrivateJid =
+              msg.key.remoteJidAlt && String(msg.key.remoteJidAlt).endsWith("@s.whatsapp.net")
+                ? String(msg.key.remoteJidAlt)
+                : remoteJid;
+            learnContactEntry(pushName, preferredPrivateJid, true);
           } else if (isGroup && participantJid) {
-            learnContactEntry(pushName, participantJid, true);
+            const preferredGroupMemberJid =
+              msg.key.participantAlt && String(msg.key.participantAlt).endsWith("@s.whatsapp.net")
+                ? String(msg.key.participantAlt)
+                : participantJid;
+            learnContactEntry(pushName, preferredGroupMemberJid, true, { onlyIfMissing: true });
           }
         }
 
