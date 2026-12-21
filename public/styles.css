@@ -387,6 +387,11 @@ html, body {
   border-radius: 10px;
   object-fit: contain;
 }
+.lightbox button {
+  flex: 0 0 auto;
+  width: auto;
+  padding: 10px 22px;
+}
 .row-inline { display: flex; align-items: center; gap: 6px; }
 .quick-form {
   display: flex;

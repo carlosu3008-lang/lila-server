@@ -1,9 +1,9 @@
-const CACHE_NAME = "lila-pwa-v8";
+const CACHE_NAME = "lila-pwa-v9";
 const STATIC_ASSETS = [
   "/app/",
   "/app/index.html",
-  "/app/styles.css?v=8",
-  "/app/app.js?v=8",
+  "/app/styles.css?v=9",
+  "/app/app.js?v=9",
   "/app/manifest.json",
   "/app/icon.svg",
 ];
