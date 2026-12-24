@@ -944,6 +944,21 @@ async function safeSendMessage(jid, content, options = {}) {
   if (!sock) throw new Error("Socket de WhatsApp no inicializado");
   const target = normalizeTargetJid(jid);
   const { ensureFreshSession, ...sendOpts } = options || {};
+  const isExternalDirect = Boolean(
+    target &&
+      (target.endsWith("@s.whatsapp.net") || target.endsWith("@lid")) &&
+      (!OWNER_PHONE || !target.includes(OWNER_PHONE))
+  );
+
+  // Refrescar sesión Signal antes de enviar a chats externos o cuando ensureFreshSession=true (erradica "Esperando mensaje...")
+  if ((ensureFreshSession || isExternalDirect) && typeof sock.assertSessions === "function") {
+    try {
+      await Promise.race([
+        sock.assertSessions([target], true),
+        new Promise((resolve) => setTimeout(resolve, 2500)),
+      ]);
+    } catch (_) {}
+  }
 
   // Pre-generar y pre-guardar el mensaje en sentMessagesCache ANTES de enviarlo por red (elimina la condición de carrera de 8ms en reintentos Signal)
   const msgId = sendOpts.messageId || (typeof generateMessageIDV2 === "function" ? generateMessageIDV2(sock.user?.id) : undefined);
@@ -967,13 +982,31 @@ async function safeSendMessage(jid, content, options = {}) {
     if (sent.key?.id) markLilaOwnMessageId(sent.key.id);
     rememberMessage(sent, true);
   }
-  scheduleSyncAuthToMongo(2000);
+  scheduleSyncAuthToMongo(ensureFreshSession || isExternalDirect ? 500 : 2000);
   return sent;
 }
 
 const inboxMessages = [];
 const recentEmails = [];
 const chatHistoryByJid = new Map();
+const recentChatMessagesByJid = new Map();
+
+function pushRecentChatMessage(jid, author, text) {
+  if (!jid || !text) return;
+  const clean = String(text).trim().slice(0, 320);
+  if (!clean) return;
+  let list = recentChatMessagesByJid.get(jid);
+  if (!list) {
+    list = [];
+    recentChatMessagesByJid.set(jid, list);
+  }
+  list.push({ author: String(author || "Contacto"), text: clean, ts: Date.now() });
+  if (list.length > 5) list.splice(0, list.length - 5);
+  if (recentChatMessagesByJid.size > 120) {
+    const oldestKey = recentChatMessagesByJid.keys().next().value;
+    if (oldestKey) recentChatMessagesByJid.delete(oldestKey);
+  }
+}
 
 // --- FECHA Y HORA EN COLOMBIA (America/Bogota) ---
 function getColombiaNowParts() {
@@ -2205,7 +2238,7 @@ const CLOUD_TOOLS_DECLARATIONS = [
   {
     name: "search_web_live",
     description:
-      "Busca información actualizada en tiempo real en Google/Internet sobre cualquier noticia, evento, precio, partido, herramienta o tema.",
+      "Busca información actualizada en tiempo real en Google/Internet ÚNICAMENTE para noticias recientes, clima, precios actuales, partidos o eventos recientes/futuros. NO la uses para conocimiento general estable (películas pasadas, historia, ciencia básica, definiciones o matemáticas).",
     parameters: {
       type: "OBJECT",
       properties: {
@@ -2229,7 +2262,7 @@ const CLOUD_TOOLS_DECLARATIONS = [
   {
     name: "record_finance_transaction",
     description:
-      "Registra en MongoDB Atlas un gasto, pago, transferencia de Nequi/Bancolombia o ingreso financiero del Señor Carlos (ej. 'anota que gasté 20.000 en almuerzo', 'le transferí 50 mil a mi mamá').",
+      "Registra en MongoDB Atlas un gasto, pago, transferencia o ingreso ÚNICAMENTE cuando el Señor Carlos reporte o pida anotar explícitamente una transacción real (ej. 'gasté 20.000 en almuerzo', 'pagué 50 mil', 'anota este gasto', 'me transfirieron 100 mil'). NUNCA la invoques para cálculos matemáticos, divisiones de cuentas ('divide eso entre dos') ni comentarios casuales sobre precios.",
     parameters: {
       type: "OBJECT",
       properties: {
@@ -3986,34 +4019,41 @@ async function generateMorningBriefing() {
   );
 }
 
-// --- BÚSQUEDA WEB EN TIEMPO REAL (Gemini Google Search Grounding + Respaldo Wikipedia/DDG) ---
+// --- BÚSQUEDA WEB EN TIEMPO REAL (Gemini Google Search Grounding + Respaldo Wikipedia/DDG, timeout estricto 6 s) ---
 async function searchWebLive(query) {
   const cleanQ = String(query || "").trim();
   if (!cleanQ) return "No se proporcionó consulta de búsqueda.";
+
+  const { dateStr, readable } = getColombiaNowParts();
+  const PROVIDER_TIMEOUT_MS = 6000;
 
   if (GEMINI_API_KEY) {
     const models = ["gemini-3.1-flash-lite", "gemini-2.5-flash"];
     for (const modelName of models) {
       try {
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${GEMINI_API_KEY}`;
-        const res = await fetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [
-              {
-                role: "user",
-                parts: [
-                  {
-                    text: `Busca en internet información actualizada y verificada en español sobre: "${cleanQ}". Resume los datos clave con fechas, cifras o hechos exactos.`,
-                  },
-                ],
-              },
-            ],
-            tools: [{ google_search: {} }],
-            generationConfig: { temperature: 0.2, maxOutputTokens: 600 },
-          }),
-        });
+        const res = await fetchWithTimeout(
+          url,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [
+                {
+                  role: "user",
+                  parts: [
+                    {
+                      text: `Fecha actual en Colombia: ${readable} (${dateStr}). Busca en internet información actualizada y verificada en español sobre: "${cleanQ}". Responde de forma directa y breve con los datos clave exactos.`,
+                    },
+                  ],
+                },
+              ],
+              tools: [{ google_search: {} }],
+              generationConfig: { temperature: 0.2, maxOutputTokens: 450 },
+            }),
+          },
+          PROVIDER_TIMEOUT_MS
+        );
         if (res.ok) {
           const data = await res.json();
           const parts = data?.candidates?.[0]?.content?.parts || [];
@@ -4030,10 +4070,12 @@ async function searchWebLive(query) {
 
   try {
     const ddgUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(cleanQ)}&format=json&no_html=1&kl=co-es`;
-    const ddgRes = await fetch(ddgUrl);
+    const ddgRes = await fetchWithTimeout(ddgUrl, {}, PROVIDER_TIMEOUT_MS);
     if (ddgRes.ok) {
       const ddg = await ddgRes.json();
-      if (ddg?.AbstractText) return `${ddg.AbstractText} (Fuente: ${ddg.AbstractSource || "Web"})`;
+      if (ddg?.AbstractText) {
+        return `[REFERENCIA WEB — NO pegues este párrafo crudo; sintetiza en 1-2 frases únicamente la respuesta exacta a la pregunta]: ${ddg.AbstractText}`;
+      }
     }
   } catch (_) {}
 
@@ -4041,23 +4083,27 @@ async function searchWebLive(query) {
     const wikiSearchUrl = `https://es.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
       cleanQ
     )}&utf8=&format=json&origin=*`;
-    const wsRes = await fetch(wikiSearchUrl);
+    const wsRes = await fetchWithTimeout(wikiSearchUrl, {}, PROVIDER_TIMEOUT_MS);
     if (wsRes.ok) {
       const wsData = await wsRes.json();
       const firstTitle = wsData?.query?.search?.[0]?.title;
       if (firstTitle) {
-        const sumRes = await fetch(
-          `https://es.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(firstTitle)}`
+        const sumRes = await fetchWithTimeout(
+          `https://es.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(firstTitle)}`,
+          {},
+          PROVIDER_TIMEOUT_MS
         );
         if (sumRes.ok) {
           const sumData = await sumRes.json();
-          if (sumData?.extract) return `${sumData.extract} (Fuente: Wikipedia - ${firstTitle})`;
+          if (sumData?.extract) {
+            return `[REFERENCIA WIKIPEDIA (${firstTitle}) — PROHIBIDO devolver este resumen crudo; extrae y responde en 1-2 frases únicamente el dato exacto que pidió el usuario]: ${sumData.extract}`;
+          }
         }
       }
     }
   } catch (_) {}
 
-  return `Consulta procesada para "${cleanQ}". Responde utilizando tu conocimiento general actualizado.`;
+  return `No se encontraron resultados externos rápidos para "${cleanQ}" (hoy es ${readable}). Responde de forma directa y honesta usando tu conocimiento general.`;
 }
 
 // --- CEREBRO CONVERSACIONAL DE LILA EN LA NUBE (SOPORTA TEXTO, NOTAS DE VOZ E IMÁGENES MULTIMODALES) ---
@@ -4108,23 +4154,33 @@ async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, on
       })`
     : "INACTIVO";
 
+  const recentRaw = recentChatMessagesByJid.get(jid) || [];
+  const twoHoursAgo = Date.now() - 2 * 60 * 60 * 1000;
+  const recentActive = recentRaw.filter((m) => m.ts >= twoHoursAgo).slice(-5);
+  const recentChatSnippet =
+    recentActive.length > 0
+      ? `\n13. CONTEXTO INMEDIATO DE LOS ÚLTIMOS MENSAJES EN ESTE CHAT (úsalos solo para resolver referencias como "eso", "divide eso entre dos", "qué dijo", etc.):\n${recentActive
+          .map((m) => `- ${m.author}: ${m.text}`)
+          .join("\n")}`
+      : "";
+
   const systemPrompt =
     "Eres LILA, el asistente personal de inteligencia artificial creado y desarrollado exclusivamente por el Señor Carlos (estudiante de Ingeniería de Sistemas).\n" +
-    "=== REGLAS DE IDENTIDAD Y ACCIÓN INQUEBRANTABLES ===\n" +
-    "1. Tu único nombre es LILA. NUNCA digas 'LILA 2.0', NUNCA menciones a 'J.A.R.V.I.S.' y NUNCA digas que fuiste creada por Google. Tu creador es el Señor Carlos.\n" +
-    "2. Dirígete siempre al usuario como 'Señor' o 'Señor Carlos', manteniendo siempre ortografía impecable en español (tildes y signos ¿? ¡! completos).\n" +
+    "=== REGLAS DE IDENTIDAD, ESTILO Y ACCIÓN INQUEBRANTABLES ===\n" +
+    "1. Tu único nombre es LILA. NUNCA digas 'LILA 2.0', NUNCA menciones nombres de franquicias de películas ni digas que fuiste creada por Google. Tu creador es el Señor Carlos.\n" +
+    "2. ESTILO Y PERSONALIDAD: Habla con elegancia, naturalidad y complicidad de asistente personal futurista. Usa trato de usted y 'Señor' o 'Señor Carlos' solo cuando suene natural (sin repetirlo en cada oración). Responde primero lo preguntado en 1 o 2 frases directas; amplía solo si te lo piden. Humor seco sutil y ocasional, nunca payaso. Cero muletillas robóticas ('¡Claro!', 'Entendido', 'Proceso ejecutado', '¿Hay algo más en lo que pueda ayudarle?'). Mantén ortografía impecable en español (tildes y signos ¿? ¡! completos).\n" +
     "3. CONSCIENCIA HÍBRIDA Y PODER DE AUTO-REPARACIÓN: Sabes que existes en dos nodos coordinados: LILA Cloud (24/7 en WhatsApp y Telegram) y LILA Desk (portátil Windows). Tienes el PODER REAL de auto-diagnosticarte y auto-repararte en caliente invocando `diagnose_and_repair_system` (con `applyFix: true` cuando el Señor Carlos pida reparar, reconectar WhatsApp, revisar por qué no responde WhatsApp o liberar memoria). Si WhatsApp aparece desconectado y te escriben por Telegram pidiendo arreglarlo, invoca INMEDIATAMENTE `diagnose_and_repair_system({ applyFix: true })` — jamás digas que no puedes repararlo sin intentarlo primero.\n" +
-    "4. TAREAS, AGENDA Y FINANZAS: Si el Señor Carlos pide que le recuerdes algo hoy o a cierta hora (ej. 'recuérdame ir al gym a las 3 pm'), invoca SIEMPRE `schedule_whatsapp_message` con `target: 'lila_group'`, `time` en formato 24h ('15:00') y `recurring: false`. Si dice que tiene una entrega o examen para cierto día, agenda con `add_agenda_event`. Si dice que ya entregó/terminó una tarea, que se canceló o cambió de fecha, invoca `update_or_complete_agenda_task`. Si pide anotar un gasto, pago, transferencia o ingreso, invoca `record_finance_transaction`.\n" +
+    "4. TAREAS, AGENDA Y FINANZAS ESTRICTAS: Si el Señor Carlos pide que le recuerdes algo hoy o a cierta hora (ej. 'recuérdame ir al gym a las 3 pm'), invoca SIEMPRE `schedule_whatsapp_message` con `target: 'lila_group'`, `time` en formato 24h ('15:00') y `recurring: false`. Si dice que tiene una entrega o examen para cierto día, agenda con `add_agenda_event`. Si dice que ya entregó/terminó una tarea, que se canceló o cambió de fecha, invoca `update_or_complete_agenda_task`. FINANZAS: Invoca `record_finance_transaction` ÚNICAMENTE ante una transacción explícita ('gasté...', 'pagué...', 'anota este gasto...', 'me transfirieron...', 'recibí...'). NUNCA la invoques para cálculos matemáticos, divisiones de cuentas ('divide eso entre dos') ni comentarios casuales sobre precios.\n" +
     `5. CORREOS GMAIL PROPIOS DEL SEÑOR CARLOS: Su correo Personal es '${ownerPersonalEmail}' y su correo Institucional/Uniguajira es '${ownerUniEmail}'. Si pide enviar un correo 'a mi institucional' o 'a mi cuenta de la universidad', el destinatario 'to' es SIEMPRE '${ownerUniEmail}' (jamás uses correos de terceros como comunicaciones@uniguajira.edu.co). Si pide enviar 'a mi correo personal', el destinatario 'to' es '${ownerPersonalEmail}'.\n` +
     "6. ÓRDENES MÚLTIPLES Y GRUPOS DE WHATSAPP: Si el Señor Carlos pide dos o más cosas en un mismo mensaje, invoca TODAS las herramientas necesarias. Si te pide escribir o presentarte en OTRO grupo o contacto de WhatsApp (ej. 'escríbele en el grupo Cuarto gamer' o 'mándale un mensaje a mi mamá'), invoca `send_whatsapp_message` con el nombre en `target`.\n" +
     `7. FAMILIA Y VÍNCULOS APRENDIDOS (${relPairs}): Mamá es Paula (él le dice 'Pechy', saludo natural sin cursilerías). Tiene dos hermanas: Nelly y Perla. Si el Señor Carlos te enseña un vínculo nuevo (ej. 'mi prima es Vero' o 'el número de Vero es...'), invoca \`save_contact_or_relationship\` para aprenderlo permanentemente.\n` +
     "8. MEMORIA DE CHATS, DELEGACIÓN, CONTACTOS Y MODO NO MOLESTAR / OCUPADO: Si el Señor Carlos pregunta qué le dijo alguien ('¿qué me dijo mi mamá?', '¿de qué hablaron en el grupo?'), invoca `get_chat_history`. Si pregunta si tienes un contacto o pide ver sus contactos, invoca `list_or_search_contacts`. Si te pide hablar con alguien para averiguar algo ('pregúntale a mi mamá qué hará de almuerzo y me avisas'), invoca `delegate_conversation`. Si dice que va a estar ocupado, que no lo molesten, durmiendo, en clase o en el gym ('activa modo no molestar', 'activa modo ocupado'), invoca `set_busy_mode`. ESTADO REAL VERIFICADO DEL SERVIDOR AHORA MISMO PARA EL MODO NO MOLESTAR: " +
     busyStatusStr +
     " (REGLA INQUEBRANTABLE: Si el Señor Carlos pregunta si el Modo No Molestar está activo o sigue activo, responde ÚNICAMENTE según este estado real del servidor e IGNORA cualquier mensaje anterior del historial que diga lo contrario).\n" +
-    "9. BÚSQUEDA WEB, BRIEFING MATUTINO Y CONTROL REMOTO DEL PORTÁTIL: Posees `search_web_live` para buscar información en tiempo real en Google, `get_daily_briefing` para entregarle el informe ejecutivo del día, y `execute_on_laptop` para enviar órdenes remotas a su portátil Windows (LILA Desk). ESTADO REAL VERIFICADO DEL PORTÁTIL (LILA DESK) AHORA MISMO: " +
+    "9. BÚSQUEDA WEB INTELIGENTE, BRIEFING MATUTINO Y CONTROL REMOTO DEL PORTÁTIL: Posees `search_web_live` ÚNICAMENTE para información en tiempo real, noticias recientes, clima, resultados deportivos recientes o precios actuales. PROHIBIDO llamar a `search_web_live` para conocimiento general estable (duración o datos de películas anteriores, historia, definiciones, ciencia básica, matemáticas): responde eso directamente de memoria en 1-2 frases. Cuando sí recibas resultados web o de Wikipedia, sintetiza solo el dato exacto pedido; jamás pegues resúmenes crudos. También tienes `get_daily_briefing` y `execute_on_laptop` para su portátil Windows (LILA Desk). ESTADO REAL VERIFICADO DEL PORTÁTIL (LILA DESK) AHORA MISMO: " +
     getDeskStatusInfo().label +
     ". Si el Señor Carlos pregunta si el portátil está encendido o conectado, responde DIRECTAMENTE con este estado real sin mandar comandos innecesarios. Si está DESCONECTADO, jamás digas que apagaste o ejecutaste algo en el portátil.\n" +
-    `11. FECHA Y HORA ACTUAL: Hoy es ${readable} (${dateStr}), hora actual en Colombia: ${timeStr}. Próximos 14 días exactos: ${buildNext14DaysCalendar(dateStr)}. ${locStr}${routinesInfo}${chatContextHint}${lastMailInfo}`;
+    `11. FECHA Y HORA ACTUAL: Hoy es ${readable} (${dateStr}), hora actual en Colombia: ${timeStr}. Próximos 14 días exactos: ${buildNext14DaysCalendar(dateStr)}. ${locStr}${routinesInfo}${chatContextHint}${lastMailInfo}${recentChatSnippet}`;
 
   const history = chatHistoryByJid.get(jid) || [];
   const userParts = [];
@@ -4832,6 +4888,16 @@ async function startWhatsApp() {
           }
         }
 
+        // Guardar últimos 5 mensajes reales del chat (incluyendo mensajes del Señor Carlos y terceros, excluyendo comandos a LILA)
+        if (!isCommandForLila && msgAgeSeconds <= 300) {
+          const authorLabel = msg.key.fromMe ? "Señor Carlos" : pushName;
+          pushRecentChatMessage(
+            remoteJid,
+            authorLabel,
+            isVoiceNoteCommand ? `[Nota de voz]: ${cleanText}` : cleanText
+          );
+        }
+
         // Guardar en memoria y en chat_logs de MongoDB (solo textos relevantes; con TTL automático de 7 días para no llenar MongoDB/Render)
         if (!msg.key.fromMe && msgAgeSeconds <= 120) {
           const isTinyGroupNoise = isGroup && cleanText.length <= 2 && !isVoiceNoteCommand;
@@ -4970,10 +5036,19 @@ async function startWhatsApp() {
               await safeSendMessage(remoteJid, { text: `🤖 *LILA:* ${partialText.trim()}` }, { quoted: msg });
             }
           };
-          const reply = await askLilaCloudAI(query, historyKey, true, sendIntermediate, inlineMedia);
-          if (reply && reply.trim()) {
-            const voicePrefix = isVoiceNoteCommand ? `🎙️ _"${rawQuery}"_\n\n` : "";
-            await safeSendMessage(remoteJid, { text: `🤖 *LILA:* ${voicePrefix}${reply.trim()}` }, { quoted: msg });
+          if (typeof sock.sendPresenceUpdate === "function") {
+            sock.sendPresenceUpdate("composing", remoteJid).catch(() => {});
+          }
+          try {
+            const reply = await askLilaCloudAI(query, historyKey, true, sendIntermediate, inlineMedia);
+            if (reply && reply.trim()) {
+              const voicePrefix = isVoiceNoteCommand ? `🎙️ _"${rawQuery}"_\n\n` : "";
+              await safeSendMessage(remoteJid, { text: `🤖 *LILA:* ${voicePrefix}${reply.trim()}` }, { quoted: msg });
+            }
+          } finally {
+            if (typeof sock.sendPresenceUpdate === "function") {
+              sock.sendPresenceUpdate("paused", remoteJid).catch(() => {});
+            }
           }
           continue;
         }
@@ -4997,9 +5072,18 @@ async function startWhatsApp() {
         }
 
         const guestQuery = rawQuery || `Hola Lila, soy ${pushName}, preséntate brevemente.`;
-        const guestReply = await askLilaGuestAI(guestQuery, pushName, senderKey);
-        if (guestReply && guestReply.trim()) {
-          await safeSendMessage(remoteJid, { text: `🤖 *LILA:* ${guestReply.trim()}` }, { quoted: msg });
+        if (typeof sock.sendPresenceUpdate === "function") {
+          sock.sendPresenceUpdate("composing", remoteJid).catch(() => {});
+        }
+        try {
+          const guestReply = await askLilaGuestAI(guestQuery, pushName, senderKey);
+          if (guestReply && guestReply.trim()) {
+            await safeSendMessage(remoteJid, { text: `🤖 *LILA:* ${guestReply.trim()}` }, { quoted: msg });
+          }
+        } finally {
+          if (typeof sock.sendPresenceUpdate === "function") {
+            sock.sendPresenceUpdate("paused", remoteJid).catch(() => {});
+          }
         }
       }
     } catch (err) {
@@ -5853,6 +5937,21 @@ async function sendTelegramMessage(chatId, text) {
   }
 }
 
+async function sendTelegramChatAction(chatId, action = "typing") {
+  if (!TELEGRAM_BOT_TOKEN || !chatId) return;
+  try {
+    await fetchWithTimeout(
+      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendChatAction`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: chatId, action }),
+      },
+      4000
+    );
+  } catch (_) {}
+}
+
 async function downloadTelegramFileBuffer(fileId) {
   if (!TELEGRAM_BOT_TOKEN || !fileId) return null;
   const infoRes = await fetchWithTimeout(
@@ -5983,6 +6082,9 @@ async function pollTelegramUpdates() {
           cloudState.telegramChatId = chatId;
           saveCloudState(true);
         }
+
+        // Indicar "escribiendo..." inmediatamente en Telegram al recibir mensaje autorizado
+        sendTelegramChatAction(chatId, "typing").catch(() => {});
 
         let promptText = textBody;
         let inlineMedia = null;

@@ -296,7 +296,13 @@ function evaluateUnifiedActionRetryHint(userPromptText, stepText, calledTools) {
   const tools = calledTools || new Set();
 
   // 1. Finanzas: afirmó guardar gasto/ingreso sin llamar record_finance_transaction
+  // (Nunca forzar registro si el usuario solo pidió un cálculo matemático o división de cuenta)
+  const isMathOnlyQuery =
+    /\b(?:divide|dividir|div[ií]delo|multiplica|suma|resta|cu[aá]nto\s+es|entre\s+\d+|a\s+cu[aá]nto\s+(?:sale|toca)|mitad)\b/i.test(
+      u
+    ) && !/\b(?:anota|registra|guarda|gast[eé]|pagu[eé]|transfer[ií]|me\s+transfirieron|ingres[oó])\b/i.test(u);
   const claimedFinanceSaved =
+    !isMathOnlyQuery &&
     /(he\s+(?:registrado|anotado|guardado).*(?:gasto|ingreso|pago|transferencia|movimiento)|(?:gasto|ingreso|pago)\s+(?:registrado|anotado|guardado))/i.test(
       s
     );
