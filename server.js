@@ -297,6 +297,22 @@ function pushMemoryToDeskSse(key, value) {
   }
 }
 
+function pushClipboardToDeskSse(text, source = "cloud") {
+  const clean = String(text || "").trim();
+  if (deskSseClients.size === 0 || !clean) return false;
+  const payload = `event: clipboard\ndata: ${JSON.stringify({ text: clean.slice(0, 8000), source, ts: Date.now() })}\n\n`;
+  let delivered = false;
+  for (const res of [...deskSseClients]) {
+    try {
+      res.write(payload);
+      delivered = true;
+    } catch (_) {
+      deskSseClients.delete(res);
+    }
+  }
+  return delivered;
+}
+
 function isQuietHoursNow() {
   const { timeStr } = getColombiaNowParts();
   // Horario nocturno anti-molestia: 22:30 a 07:00 hora Colombia
@@ -2361,6 +2377,18 @@ const CLOUD_TOOLS_DECLARATIONS = [
     },
   },
   {
+    name: "send_to_laptop_clipboard",
+    description:
+      "Envía un texto o enlace directamente al portapapeles de Windows del portátil (LILA Desk) en tiempo real para que el Señor Carlos solo presione Ctrl+V.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        text: { type: "STRING", description: "Texto o enlace exacto a copiar en el portapapeles de Windows." },
+      },
+      required: ["text"],
+    },
+  },
+  {
     name: "search_web_live",
     description:
       "Busca información actualizada en tiempo real en Google/Internet ÚNICAMENTE para noticias recientes, clima, precios actuales, partidos o eventos recientes/futuros. NO la uses para conocimiento general estable (películas pasadas, historia, ciencia básica, definiciones o matemáticas).",
@@ -3481,6 +3509,15 @@ async function executeCloudToolCall(name, args, context = {}) {
           ? "El portátil ejecutará la acción en unos segundos con aviso previo de 10 s."
           : "En cuanto termine, le enviaré el resultado aquí. (Nota: no inventes si usará Spotify o YouTube a menos que el Señor Carlos lo haya especificado)."
       }`;
+    }
+    case "send_to_laptop_clipboard": {
+      const clipText = String(args?.text || "").trim();
+      if (!clipText) return "Indique el texto o enlace que desea copiar en su portátil, Señor.";
+      const ok = pushClipboardToDeskSse(clipText, "chat");
+      if (!ok) {
+        return "Su portátil no aparece conectado en este momento, Señor. En cuanto encienda LILA Desk podrá enviarlo al portapapeles.";
+      }
+      return "Listo, Señor. Ya quedó en el portapapeles de su portátil, listo para Ctrl + V.";
     }
     case "search_web_live": {
       return await searchWebLive(String(args?.query || ""));
@@ -6462,6 +6499,23 @@ function startTelegramBot() {
   console.log("[LILA] ✈️ Bot de Telegram 24/7 activo.");
   pollTelegramUpdates();
 }
+
+// Portapapeles Universal (Celular/App -> Portátil Windows en <200ms vía SSE)
+app.post("/api/v1/clipboard", (req, res) => {
+  const authHeader = String(req.headers.authorization || "");
+  const bearer = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+  const key = String(req.headers["x-lila-key"] || bearer || req.query?.key || "").trim();
+  if (LILA_SECRET_KEY && key !== LILA_SECRET_KEY) {
+    return res.status(401).json({ ok: false, error: "Unauthorized" });
+  }
+  const text = String(req.body?.text || "").trim();
+  if (!text) return res.status(400).json({ ok: false, error: "Falta el campo 'text'." });
+  const delivered = pushClipboardToDeskSse(text, String(req.body?.source || "mobile_app"));
+  if (!delivered) {
+    return res.status(503).json({ ok: false, error: "LILA Desk no está conectado en línea." });
+  }
+  return res.json({ ok: true, message: "Copiado al portapapeles del portátil." });
+});
 
 // Registrar rutas unificadas del Bloque 4 (/api/memories, /api/busy-mode, /api/finances, /api/diagnose)
 registerUnifiedApiRoutes(app, {
