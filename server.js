@@ -285,14 +285,88 @@ function pushDndStateToDeskSse(isActive) {
   }
 }
 
+function isQuietHoursNow() {
+  const { timeStr } = getColombiaNowParts();
+  // Horario nocturno anti-molestia: 22:30 a 07:00 hora Colombia
+  return timeStr >= "22:30" || timeStr < "07:00";
+}
+
+function isTrivialClosingMessage(text) {
+  const clean = String(text || "").trim();
+  if (!clean || clean.length > 28) return false;
+  if (/[¿?]/.test(clean)) return false;
+  // Solo emojis o signos de puntuación
+  const stripped = clean
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9\s]/g, "")
+    .trim();
+  if (!stripped) return true;
+  return /^(?:ok|okay|oki|okis|listo|gracias|muchas gracias|dale|bien|super|genial|perfecto|entendido|vale|va|bueno|si|no|jaja+|jeje+|jiji+|chao|chau|bye|hasta luego|nos vemos|amen|bendiciones|tranqui|tranquilo|todo bien)$/.test(
+    stripped
+  );
+}
+
+function buildBusyModeExecutiveReport(bmSnapshot, expiredByTimer = false) {
+  const reason = String(bmSnapshot?.reason || "").trim();
+  const isGeneric =
+    !reason || /^(en\s+modo\s+no\s+molestar|modo\s+no\s+molestar|no\s+molestar|ocupado(\s+en\s+este\s+momento)?)$/i.test(reason);
+  const inbox = Array.isArray(bmSnapshot?.inbox) ? bmSnapshot.inbox : [];
+  const prefix = expiredByTimer
+    ? "El tiempo del Modo No Molestar ha concluido, Señor."
+    : "Modo No Molestar desactivado, Señor.";
+
+  if (inbox.length === 0) {
+    return `${prefix} Todo tranquilo: no ingresaron mensajes pendientes mientras estuvo ocupado.`;
+  }
+
+  // Agrupar recados por remitente para un parte ejecutivo limpio
+  const bySender = new Map();
+  for (const item of inbox) {
+    const sender = item.from || "Contacto";
+    if (!bySender.has(sender)) bySender.set(sender, []);
+    bySender.get(sender).push(String(item.text || "").trim());
+  }
+  const lines = [];
+  for (const [sender, msgs] of bySender.entries()) {
+    const joined = msgs.join(" / ").slice(0, 180);
+    lines.push(`• *${sender}:* "${joined}"`);
+  }
+  const contextStr = isGeneric ? "Mientras estuvo ocupado" : `Mientras estuvo ${reason}`;
+  return (
+    `${prefix} ${contextStr} atendí ${bySender.size} chat(s):\n` +
+    `${lines.join("\n")}\n\n` +
+    `¿Desea que le responda a alguno?`
+  );
+}
+
+function notifyOwnerBusyModeExpired(bmSnapshot) {
+  const reportText = `🤖 *LILA:* ${buildBusyModeExecutiveReport(bmSnapshot, true)}`;
+  const notifyJid = connectionStatus === "connected" && sock ? getOwnerNotificationJid() : null;
+  if (notifyJid) {
+    safeSendMessage(notifyJid, { text: reportText }).catch(() => {});
+  }
+  if (TELEGRAM_BOT_TOKEN && cloudState.telegramChatId) {
+    sendTelegramMessage(cloudState.telegramChatId, reportText).catch(() => {});
+  }
+}
+
 function ensureBusyModeFresh() {
   const bm = cloudState.busyMode;
   if (bm && bm.active && bm.untilTimestamp && Date.now() >= Number(bm.untilTimestamp)) {
+    const snapshot = {
+      reason: bm.reason,
+      handledCount: bm.handledCount || 0,
+      inbox: Array.isArray(bm.inbox) ? [...bm.inbox] : [],
+    };
     bm.active = false;
     bm.untilTimestamp = null;
+    bm.inbox = [];
     saveCloudState(true);
     pushDndStateToDeskSse(false);
     console.log("[LILA] ⏰ Modo No Molestar expirado automáticamente por temporizador.");
+    notifyOwnerBusyModeExpired(snapshot);
     return true;
   }
   return false;
@@ -373,7 +447,10 @@ let cloudState = {
     active: false,
     reason: "ocupado en este momento",
     untilTimestamp: null,
+    inbox: [],
   },
+  overnightDigest: [],
+  filteredSpamDigest: [],
 };
 
 const processedCommandIdsSet = new Set();
@@ -3303,6 +3380,11 @@ async function executeCloudToolCall(name, args, context = {}) {
       const isActive = Boolean(args?.active);
       const reason = String(args?.reason || "en modo no molestar").trim();
       const durationMins = Number(args?.durationMinutes) || 0;
+      const prevSnapshot = {
+        reason: cloudState.busyMode?.reason,
+        handledCount: cloudState.busyMode?.handledCount || 0,
+        inbox: Array.isArray(cloudState.busyMode?.inbox) ? [...cloudState.busyMode.inbox] : [],
+      };
       cloudState.busyMode = {
         active: isActive,
         reason,
@@ -3311,6 +3393,7 @@ async function executeCloudToolCall(name, args, context = {}) {
         handledCount: isActive ? 0 : cloudState.busyMode?.handledCount || 0,
         lastHandledFrom: isActive ? null : cloudState.busyMode?.lastHandledFrom || null,
         lastHandledAt: isActive ? null : cloudState.busyMode?.lastHandledAt || null,
+        inbox: [],
       };
       // Limpiar enfriamientos y pausas manuales previas al momento de activar el Modo No Molestar
       busyAutoRepliedAt.clear();
@@ -3323,10 +3406,14 @@ async function executeCloudToolCall(name, args, context = {}) {
       saveCloudState(true);
       pushDndStateToDeskSse(isActive);
       if (!isActive) {
-        return "Modo No Molestar / Ocupado desactivado, Señor Carlos. Ya no responderé automáticamente en sus chats privados y la voz de su portátil vuelve a estar activa.";
+        return buildBusyModeExecutiveReport(prevSnapshot, false);
       }
       const durText = durationMins > 0 ? ` durante ${durationMins} minutos` : "";
-      return `Modo No Molestar / Ocupado activado (${reason}${durText}). Atenderé únicamente sus chats privados (espera de 20s para agrupar mensajes, prioridad Familia VIP, pausa automática de 10 min si usted chatea después de este momento, silencio en el portátil y cero spam en grupos).`;
+      const isGeneric = /^(en\s+modo\s+no\s+molestar|modo\s+no\s+molestar|no\s+molestar|ocupado(\s+en\s+este\s+momento)?)$/i.test(
+        reason
+      );
+      const reasonNote = isGeneric ? "" : ` (${reason})`;
+      return `Listo, Señor. Modo No Molestar activo${durText}${reasonNote}. Atenderé sus chats privados en silencio y solo lo interrumpiré si surge una urgencia.`;
     }
     case "get_daily_briefing": {
       return await generateMorningBriefing();
@@ -4029,6 +4116,60 @@ async function generateMorningBriefing() {
     }
   } catch (_) {}
 
+  // Balance de gastos de los últimos 7 días desde MongoDB
+  let financeWeekLine = "Sin movimientos registrados esta semana.";
+  if (isMongoConnected && mongoDb) {
+    try {
+      const weekStart = addDaysToDateStr(todayStr, -6);
+      const weekDocs = await mongoDb
+        .collection("finances")
+        .find({ dateStr: { $gte: weekStart, $lte: todayStr } })
+        .limit(200)
+        .toArray();
+      if (weekDocs.length > 0) {
+        let weekExp = 0;
+        let weekInc = 0;
+        for (const d of weekDocs) {
+          const val = Number(d.numericAmount || d.amount || 0);
+          if (/^(ingreso|income|recibido|abono|entrada)$/i.test(String(d.type || ""))) weekInc += val;
+          else weekExp += val;
+        }
+        const fmt = (n) => `$${Math.round(n).toLocaleString("es-CO")}`;
+        financeWeekLine = `Gastos (7 días): ${fmt(weekExp)}${weekInc > 0 ? ` | Ingresos: ${fmt(weekInc)}` : ""} (${weekDocs.length} mov.).`;
+      }
+    } catch (_) {}
+  }
+
+  // Correos no urgentes retenidos durante el horario nocturno (22:30 - 07:00)
+  let overnightBlock = "";
+  if (Array.isArray(cloudState.overnightDigest) && cloudState.overnightDigest.length > 0) {
+    const items = cloudState.overnightDigest
+      .slice(0, 5)
+      .map((e) => `• [${e.account}] *${e.subject}* (${e.from})`)
+      .join("\n");
+    overnightBlock = `\n\n🌙 *Recibidos en horario nocturno:*\n${items}`;
+    cloudState.overnightDigest = [];
+    saveCloudState();
+  }
+
+  // Resumen agrupado de publicidad/spam filtrado (1 sola mención, cero ruido en el día)
+  let spamBlock = "";
+  if (Array.isArray(cloudState.filteredSpamDigest) && cloudState.filteredSpamDigest.length > 0) {
+    const counts = new Map();
+    for (const s of cloudState.filteredSpamDigest) {
+      const key = String(s.sender || "Promociones").trim();
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    const topStr = Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4)
+      .map(([k, c]) => `${c} de ${k}`)
+      .join(", ");
+    spamBlock = `\n\n🧹 *Promociones filtradas (${cloudState.filteredSpamDigest.length}):* ${topStr}.`;
+    cloudState.filteredSpamDigest = [];
+    saveCloudState();
+  }
+
   const momRoutine = schedules.find(
     (s) => s.active && s.recurring && (String(s.target).includes(MOM_LID_JID) || /pechy|paula|mam/i.test(String(s.contactName || "")))
   );
@@ -4039,13 +4180,13 @@ async function generateMorningBriefing() {
     : "Sin rutina matutina activa.";
 
   return (
-    `☀️ *Informe Ejecutivo Matutino de LILA*\n` +
-    `🗓️ *${readable}*\n\n` +
-    `🌤️ *Clima en La Guajira:*\n${weatherText}\n\n` +
-    `📚 *Agenda y Compromisos (${pendingTasks.length}):*\n${agendaSection}\n\n` +
-    `📧 *Correos Importantes No Leídos:*\n${mailSection}\n\n` +
+    `☀️ *Resumen Matutino — ${readable}*\n\n` +
+    `🌤️ *Clima:*\n${weatherText}\n\n` +
+    `📚 *Agenda (${pendingTasks.length}):*\n${agendaSection}\n\n` +
+    `💰 *Finanzas:* ${financeWeekLine}\n\n` +
+    `📧 *Correos relevantes:*\n${mailSection}${overnightBlock}${spamBlock}\n\n` +
     `❤️ *Familia:* ${momStatus}\n\n` +
-    `Que tenga un excelente y productivo día, Señor Carlos.`
+    `Todo en orden para comenzar el día, Señor.`
   );
 }
 
@@ -4136,6 +4277,83 @@ async function searchWebLive(query) {
   return `No se encontraron resultados externos rápidos para "${cleanQ}" (hoy es ${readable}). Responde de forma directa y honesta usando tu conocimiento general.`;
 }
 
+// --- MEMORIA VIVA UNIFICADA (Inyección + Auto-extracción silenciosa en segundo plano) ---
+function formatUnifiedMemoriesForPrompt() {
+  const mems = cloudState.unifiedMemories;
+  if (!mems || typeof mems !== "object") return "";
+  const entries = Object.entries(mems)
+    .filter(([k, v]) => k && v && (typeof v === "string" || v.value))
+    .sort((a, b) => String(b[1]?.updatedAt || "").localeCompare(String(a[1]?.updatedAt || "")))
+    .slice(0, 15)
+    .map(([k, v]) => `- ${k}: ${typeof v === "string" ? v : v.value}`);
+  if (entries.length === 0) return "";
+  return `\n14. MEMORIA VIVA DEL SEÑOR CARLOS (hechos aprendidos de sesiones anteriores; úsalos con naturalidad cuando aporten contexto):\n${entries.join("\n")}`;
+}
+
+async function maybeAutoExtractMemory(userPromptText) {
+  const txt = String(userPromptText || "").trim();
+  if (txt.length < 18 || txt.length > 450) return;
+  // Filtro rápido 0 tokens: solo intentar extraer si hay señales de hecho duradero del Señor Carlos
+  const hasDurableSignal =
+    /\b(?:mi\s+(?:materia|profesor|profe|proyecto|tesis|amigo|amiga|novia|primo|prima|t[ií]o|t[ií]a|hobby|carrera|semestre|horario|meta|objetivo|carro|moto|gym|gimnasio)|estoy\s+(?:viendo|cursando|trabajando\s+en|estudiando|desarrollando)|me\s+(?:gusta|encanta|interesa|cuesta)|vivo\s+en|estudio\s+en|mi\s+cumplea[ñn]os|prefiero\s+que)\b/i.test(
+      txt
+    );
+  if (!hasDurableSignal) return;
+  if (!GROQ_API_KEY && !GEMINI_API_KEY) return;
+
+  try {
+    const extractPrompt =
+      `Analiza este mensaje del Señor Carlos: "${txt}"\n` +
+      `Si contiene un hecho personal duradero útil para recordar en futuras sesiones (materias, proyectos, profesores, preferencias, gustos, personas, metas), responde SOLO un JSON válido: {"key":"tema_corto_snake_case","value":"hecho conciso en español"}.\n` +
+      `Si es solo una orden pasajera, pregunta o charla sin hecho duradero, responde SOLO: {"skip":true}`;
+
+    let raw = "";
+    if (GROQ_API_KEY) {
+      const gRes = await fetchWithTimeout(
+        "https://api.groq.com/openai/v1/chat/completions",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${GROQ_API_KEY}` },
+          body: JSON.stringify({
+            model: "llama-3.1-8b-instant",
+            messages: [{ role: "user", content: extractPrompt }],
+            temperature: 0.1,
+            max_tokens: 120,
+          }),
+        },
+        5000
+      );
+      if (gRes.ok) {
+        const gData = await gRes.json();
+        raw = gData?.choices?.[0]?.message?.content || "";
+      }
+    }
+    if (!raw) return;
+    const jsonMatch = raw.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) return;
+    const parsed = JSON.parse(jsonMatch[0]);
+    if (parsed.skip || !parsed.key || !parsed.value) return;
+
+    const mKey = String(parsed.key).trim().toLowerCase().replace(/[^a-z0-9_áéíóúñ]/g, "_").slice(0, 48);
+    const mVal = String(parsed.value).trim().slice(0, 220);
+    if (!mKey || !mVal) return;
+
+    if (!cloudState.unifiedMemories || typeof cloudState.unifiedMemories !== "object") {
+      cloudState.unifiedMemories = {};
+    }
+    const nowIso = new Date().toISOString();
+    cloudState.unifiedMemories[mKey] = { value: mVal, source: "auto_cloud", updatedAt: nowIso };
+    saveCloudState();
+    if (isMongoConnected && mongoDb) {
+      await mongoDb
+        .collection("unified_memories")
+        .updateOne({ key: mKey }, { $set: { key: mKey, value: mVal, source: "auto_cloud", updatedAt: nowIso } }, { upsert: true })
+        .catch(() => {});
+    }
+    console.log(`[LILA Memory] 🧠 Auto-aprendido (${mKey}): "${mVal}"`);
+  } catch (_) {}
+}
+
 // --- CEREBRO CONVERSACIONAL DE LILA EN LA NUBE (SOPORTA TEXTO, NOTAS DE VOZ E IMÁGENES MULTIMODALES) ---
 async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, onProgress = null, inlineMedia = null) {
   ensureBusyModeFresh();
@@ -4194,6 +4412,8 @@ async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, on
           .join("\n")}`
       : "";
 
+  const unifiedMemoriesSnippet = formatUnifiedMemoriesForPrompt();
+
   const systemPrompt =
     "Eres LILA, el asistente personal de inteligencia artificial creado y desarrollado exclusivamente por el Señor Carlos (estudiante de Ingeniería de Sistemas).\n" +
     "=== REGLAS DE IDENTIDAD, ESTILO Y ACCIÓN INQUEBRANTABLES ===\n" +
@@ -4210,7 +4430,7 @@ async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, on
     "9. BÚSQUEDA WEB INTELIGENTE, BRIEFING MATUTINO Y CONTROL REMOTO DEL PORTÁTIL: Posees `search_web_live` ÚNICAMENTE para información en tiempo real, noticias recientes, clima, resultados deportivos recientes o precios actuales. PROHIBIDO llamar a `search_web_live` para conocimiento general estable (duración o datos de películas anteriores, historia, definiciones, ciencia básica, matemáticas): responde eso directamente de memoria en 1-2 frases. Cuando sí recibas resultados web o de Wikipedia, sintetiza solo el dato exacto pedido; jamás pegues resúmenes crudos. También tienes `get_daily_briefing` y `execute_on_laptop` para su portátil Windows (LILA Desk). ESTADO REAL VERIFICADO DEL PORTÁTIL (LILA DESK) AHORA MISMO: " +
     getDeskStatusInfo().label +
     ". Si el Señor Carlos pregunta si el portátil está encendido o conectado, responde DIRECTAMENTE con este estado real sin mandar comandos innecesarios. Si está DESCONECTADO, jamás digas que apagaste o ejecutaste algo en el portátil.\n" +
-    `11. FECHA Y HORA ACTUAL: Hoy es ${readable} (${dateStr}), hora actual en Colombia: ${timeStr}. Próximos 14 días exactos: ${buildNext14DaysCalendar(dateStr)}. ${locStr}${routinesInfo}${chatContextHint}${lastMailInfo}${recentChatSnippet}`;
+    `11. FECHA Y HORA ACTUAL: Hoy es ${readable} (${dateStr}), hora actual en Colombia: ${timeStr}. Próximos 14 días exactos: ${buildNext14DaysCalendar(dateStr)}. ${locStr}${routinesInfo}${chatContextHint}${lastMailInfo}${recentChatSnippet}${unifiedMemoriesSnippet}`;
 
   const history = chatHistoryByJid.get(jid) || [];
   const userParts = [];
@@ -4232,13 +4452,14 @@ async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, on
       if (history.length > 10) history.splice(0, history.length - 10);
       chatHistoryByJid.set(jid, history);
       persistChatHistoryToMongo(jid, history).catch(() => {});
+      maybeAutoExtractMemory(userPrompt).catch(() => {});
     }
     return gemRes.text;
   }
 
   // Nunca caer a Groq solo-texto si el usuario adjuntó una imagen/foto (evita alucinar contenido visual)
   if (inlineMedia && inlineMedia.data) {
-    return "Señor Carlos, el motor de visión de imágenes (Gemini) está temporalmente saturado. Intente enviarme la imagen nuevamente en unos segundos.";
+    return "El motor de visión está temporalmente saturado, Señor. Intente enviarme la imagen en unos segundos.";
   }
 
   if (GROQ_API_KEY) {
@@ -4252,12 +4473,13 @@ async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, on
         if (typeof persistChatHistoryToMongo === "function") {
           persistChatHistoryToMongo(jid, history).catch(() => {});
         }
+        maybeAutoExtractMemory(userPrompt).catch(() => {});
       }
       return groqRes.text;
     }
   }
 
-  return `Señor Carlos, el nodo en la nube está activo pero los proveedores de IA devolvieron error temporal (${gemRes.error || "sin respuesta"}).`;
+  return `Mis proveedores de IA devolvieron un error temporal (${gemRes.error || "sin respuesta"}), Señor. Reintente en unos segundos.`;
 }
 
 // --- MODO INVITADO SEGURO (CERO HERRAMIENTAS PRIVADAS + LÍMITE DE 4 MSJS/HORA) ---
@@ -4405,10 +4627,11 @@ async function handleBusyModeAndDelegatedIncoming({ remoteJid, pushName, cleanTe
 
   // 2. ¿Está activo el Modo Ocupado Inteligente?
   if (!cloudState.busyMode?.active) return;
-  if (cloudState.busyMode.untilTimestamp && Date.now() > cloudState.busyMode.untilTimestamp) {
-    cloudState.busyMode.active = false;
-    cloudState.busyMode.untilTimestamp = null;
-    saveCloudState();
+  if (ensureBusyModeFresh()) return;
+
+  // Filtro de cierres triviales ("ok", "gracias", "jaja", "👍"): ignorar en silencio sin responder ni molestar
+  if (isTrivialClosingMessage(cleanText) && !busyPendingTimers.has(remoteJid)) {
+    console.log(`[LILA BusyMode] 🔇 Cierre trivial ignorado en silencio de ${pushName}: "${cleanText}"`);
     return;
   }
 
@@ -4461,10 +4684,20 @@ async function handleBusyModeAndDelegatedIncoming({ remoteJid, pushName, cleanTe
           ? "se encuentra ocupado y no puede contestar"
           : `se encuentra ${rawReason} y no puede contestar`;
 
-        const recordBusyStat = () => {
+        const recordBusyStat = (msgBody = "") => {
           cloudState.busyMode.handledCount = (cloudState.busyMode.handledCount || 0) + 1;
           cloudState.busyMode.lastHandledFrom = reportName;
           cloudState.busyMode.lastHandledAt = new Date().toISOString();
+          if (!Array.isArray(cloudState.busyMode.inbox)) cloudState.busyMode.inbox = [];
+          if (msgBody) {
+            cloudState.busyMode.inbox.push({
+              from: reportName,
+              text: String(msgBody).slice(0, 220),
+              vip: isVipFamily,
+              ts: Date.now(),
+            });
+            if (cloudState.busyMode.inbox.length > 25) cloudState.busyMode.inbox.shift();
+          }
           saveCloudState();
         };
 
@@ -4498,7 +4731,7 @@ async function handleBusyModeAndDelegatedIncoming({ remoteJid, pushName, cleanTe
           await safeSendMessage(remoteJid, { text: `🤖 *LILA:* ${urgentReplyBody}` });
           busyUrgentRepliedAt.set(remoteJid, Date.now());
           busyAutoRepliedAt.set(remoteJid, Date.now());
-          recordBusyStat();
+          recordBusyStat(combinedText);
 
           const urgentAlertHeader = isVipFamily
             ? `🚨 *URGENCIA DE FAMILIA VIP (${reportName}):*`
@@ -4509,7 +4742,7 @@ async function handleBusyModeAndDelegatedIncoming({ remoteJid, pushName, cleanTe
           return;
         }
 
-        // FASE 1: Primer mensaje normal (Opción 1A — Cálida para Familia VIP / Ejecutiva para Otros, 1 sola vez)
+        // FASE 1: Primer mensaje normal (Cálido para Familia VIP / Ejecutivo para Otros, 1 sola vez; SILENCIO REAL para el Señor Carlos)
         if (!isUrgent && Date.now() - lastInitial >= cooldownMs) {
           const replyText = isVipFamily
             ? `🤖 *LILA:* ${helloPart} En este momento Carlos ${vipStatusPhrase}. Ya le dejé tu mensaje con prioridad para que te responda apenas se desocupe. Si es algo urgente, dime por aquí y le envío una alerta inmediata.`
@@ -4518,25 +4751,20 @@ async function handleBusyModeAndDelegatedIncoming({ remoteJid, pushName, cleanTe
           // Marcar cooldown SOLO DESPUÉS de confirmar que el mensaje se envió
           await safeSendMessage(remoteJid, { text: replyText });
           busyAutoRepliedAt.set(remoteJid, Date.now());
-          recordBusyStat();
-
-          const alertHeader = isVipFamily
-            ? `❤️ *Mensaje VIP de Familia (${reportName}):*`
-            : `📌 *Recado en Modo Ocupado (${reportName}):*`;
-          const summaryAlert = `${alertHeader}\n"${combinedText}"`;
-          if (notifyJid) await safeSendMessage(notifyJid, { text: summaryAlert });
-          if (cloudState.telegramChatId) await sendTelegramMessage(cloudState.telegramChatId, summaryAlert);
+          recordBusyStat(combinedText);
+          console.log(`[LILA BusyMode] 📥 Recado guardado en silencio para el parte ejecutivo (${reportName}).`);
           return;
         }
 
-        // FASE 3: Mensajes adicionales posteriores (Cero repetición en el chat del contacto, reenvío silencioso al grupo LILA)
-        recordBusyStat();
-        const followUpHeader = isUrgent
-          ? `🚨 *${reportName} insistió con urgencia en Modo Ocupado:*`
-          : `📌 *${reportName} agregó en Modo Ocupado:*`;
-        const followUpAlert = `${followUpHeader}\n"${combinedText}"`;
-        if (notifyJid) await safeSendMessage(notifyJid, { text: followUpAlert });
-        if (cloudState.telegramChatId) await sendTelegramMessage(cloudState.telegramChatId, followUpAlert);
+        // FASE 3: Mensajes adicionales posteriores (Cero repetición al contacto; solo rompe silencio si insiste con URGENCIA)
+        recordBusyStat(combinedText);
+        if (isUrgent) {
+          const followUpAlert = `🚨 *${reportName} insistió con urgencia en Modo Ocupado:*\n"${combinedText}"`;
+          if (notifyJid) await safeSendMessage(notifyJid, { text: followUpAlert });
+          if (cloudState.telegramChatId) await sendTelegramMessage(cloudState.telegramChatId, followUpAlert);
+        } else {
+          console.log(`[LILA BusyMode] 📥 Seguimiento no urgente anotado en silencio (${reportName}).`);
+        }
       } catch (err) {
         console.error("[LILA] Error en temporizador de Modo Ocupado:", err.message);
       }
@@ -5040,7 +5268,7 @@ async function startWhatsApp() {
             await safeSendMessage(
               remoteJid,
               {
-                text: "🤖 *LILA:* Modo invitado *desactivado*, Señor Carlos. A partir de este momento ignoraré a terceros y solo atenderé sus órdenes.",
+                text: "🤖 *LILA:* Modo invitado desactivado, Señor. Solo atenderé sus órdenes.",
               },
               { quoted: msg }
             );
@@ -5052,7 +5280,7 @@ async function startWhatsApp() {
             await safeSendMessage(
               remoteJid,
               {
-                text: `🤖 *LILA:* Modo invitado *activado*, Señor Carlos. Responderé a sus amigos cuando me llamen (máximo ${GUEST_MAX_MSGS_PER_HOUR} mensajes por hora y sin acceso a ninguna función privada).`,
+                text: `🤖 *LILA:* Modo invitado activo, Señor (límite de ${GUEST_MAX_MSGS_PER_HOUR} mensajes por hora y sin acceso privado).`,
               },
               { quoted: msg }
             );
@@ -5440,9 +5668,25 @@ async function pollGmailProactively() {
               });
             }
 
-            // Si es publicidad/spam, lo silenciamos sin gastar tokens de Gemini ni enviar ruido al WhatsApp
+            // Si es publicidad/spam, lo silenciamos y lo agrupamos para 1 sola mención en el briefing matutino
             if (classification.isSpam) {
-              console.log(`[LILA Gmail] 🔇 Correo publicitario filtrado (${accName}): "${email.subject}" de ${email.from}`);
+              const senderLabel = String(email.from || "Promociones").split("<")[0].replace(/["']/g, "").trim() || "Promociones";
+              if (!Array.isArray(cloudState.filteredSpamDigest)) cloudState.filteredSpamDigest = [];
+              cloudState.filteredSpamDigest.push({ sender: senderLabel, subject: email.subject, account: accName });
+              if (cloudState.filteredSpamDigest.length > 40) cloudState.filteredSpamDigest.shift();
+              saveCloudState();
+              console.log(`[LILA Gmail] 🔇 Correo publicitario filtrado y agrupado (${accName}): "${email.subject}" de ${senderLabel}`);
+              continue;
+            }
+
+            // Horario nocturno (22:30 - 07:00): retener correos no urgentes para el briefing matutino (OTP y bancos pasan siempre)
+            if (isQuietHoursNow() && !classification.otpCode && !classification.financeData && !classification.isHighPriority) {
+              const senderLabel = String(email.from || "").split("<")[0].replace(/["']/g, "").trim() || email.from;
+              if (!Array.isArray(cloudState.overnightDigest)) cloudState.overnightDigest = [];
+              cloudState.overnightDigest.push({ account: accName, from: senderLabel, subject: email.subject });
+              if (cloudState.overnightDigest.length > 15) cloudState.overnightDigest.shift();
+              saveCloudState();
+              console.log(`[LILA Gmail] 🌙 Correo no urgente retenido hasta las 7:05 a. m. (${accName}): "${email.subject}"`);
               continue;
             }
 
