@@ -285,6 +285,18 @@ function pushDndStateToDeskSse(isActive) {
   }
 }
 
+function pushMemoryToDeskSse(key, value) {
+  if (deskSseClients.size === 0 || !key || !value) return;
+  const payload = `event: memory\ndata: ${JSON.stringify({ key: String(key), value: String(value), ts: Date.now() })}\n\n`;
+  for (const res of [...deskSseClients]) {
+    try {
+      res.write(payload);
+    } catch (_) {
+      deskSseClients.delete(res);
+    }
+  }
+}
+
 function isQuietHoursNow() {
   const { timeStr } = getColombiaNowParts();
   // Horario nocturno anti-molestia: 22:30 a 07:00 hora Colombia
@@ -3498,6 +3510,7 @@ async function executeCloudToolCall(name, args, context = {}) {
             { upsert: true }
           ).catch(() => {});
         }
+        pushMemoryToDeskSse(mKey, mVal);
         return `Recuerdo guardado en su Cerebro Único (disponible en WhatsApp, Telegram y su portátil): ${mKey} = ${mVal}.`;
       }
       if (mAct === "delete") {
@@ -4392,6 +4405,7 @@ async function maybeAutoExtractMemory(userPromptText) {
         .updateOne({ key: mKey }, { $set: { key: mKey, value: mVal, source: "auto_cloud", updatedAt: nowIso } }, { upsert: true })
         .catch(() => {});
     }
+    pushMemoryToDeskSse(mKey, mVal);
     console.log(`[LILA Memory] 🧠 Auto-aprendido (${mKey}): "${mVal}"`);
   } catch (_) {}
 }
