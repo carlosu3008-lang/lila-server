@@ -1018,6 +1018,8 @@ function normalizeTargetJid(jid) {
   return sanitizeAndFormatJid(jid);
 }
 
+const sessionAssertedAt = new Map();
+
 async function safeSendMessage(jid, content, options = {}) {
   if (!sock) throw new Error("Socket de WhatsApp no inicializado");
   const target = normalizeTargetJid(jid);
@@ -1028,13 +1030,17 @@ async function safeSendMessage(jid, content, options = {}) {
       (!OWNER_PHONE || !target.includes(OWNER_PHONE))
   );
 
-  // Refrescar sesión Signal antes de enviar a chats externos o cuando ensureFreshSession=true (erradica "Esperando mensaje...")
-  if ((ensureFreshSession || isExternalDirect) && typeof sock.assertSessions === "function") {
+  // Refrescar sesión Signal solo cuando ensureFreshSession=true o si han pasado >30 min desde el último refresco en ese chat externo
+  const lastAssert = sessionAssertedAt.get(target) || 0;
+  const needsSessionRefresh =
+    Boolean(ensureFreshSession) || (isExternalDirect && Date.now() - lastAssert > 30 * 60 * 1000);
+  if (needsSessionRefresh && typeof sock.assertSessions === "function") {
     try {
       await Promise.race([
         sock.assertSessions([target], true),
-        new Promise((resolve) => setTimeout(resolve, 2500)),
+        new Promise((resolve) => setTimeout(resolve, 2000)),
       ]);
+      sessionAssertedAt.set(target, Date.now());
     } catch (_) {}
   }
 
@@ -3544,12 +3550,27 @@ function getGroqToolsDeclarations() {
   return _cachedGroqTools;
 }
 
+// Cooldown de modelos con 404/429/503 para evitar perder 2-4 s reintentando un modelo caído en cada mensaje
+const modelCooldownUntil = new Map();
+function isModelInCooldown(key) {
+  const until = modelCooldownUntil.get(key) || 0;
+  return Date.now() < until;
+}
+function markModelCooldown(key, status) {
+  const mins = status === 404 ? 30 : status === 429 ? 10 : status === 503 ? 2 : 0;
+  if (mins > 0) {
+    modelCooldownUntil.set(key, Date.now() + mins * 60 * 1000);
+    console.log(`[LILA Speed] ⏭️ Modelo ${key} en enfriamiento ${mins} min (HTTP ${status}).`);
+  }
+}
+
 async function callGroqWithToolsFallback(systemPrompt, history, userPrompt, enableTools = false, onProgress = null, context = {}) {
   if (!GROQ_API_KEY) return { ok: false, error: "Sin GROQ_API_KEY" };
   const groqModels = GROQ_TOOL_MODELS;
   let lastError = "";
 
   for (const modelName of groqModels) {
+    if (isModelInCooldown(`groq:${modelName}`)) continue;
     try {
       const messages = [
         { role: "system", content: systemPrompt },
@@ -3584,6 +3605,7 @@ async function callGroqWithToolsFallback(systemPrompt, history, userPrompt, enab
         if (!res.ok) {
           const errTxt = await res.text();
           lastError = `Groq (${modelName}) HTTP ${res.status}: ${errTxt.slice(0, 120)}`;
+          markModelCooldown(`groq:${modelName}`, res.status);
           break;
         }
 
@@ -3674,6 +3696,7 @@ async function callGeminiWithFallback(
 
   for (let i = 0; i < modelsToTry.length; i++) {
     const modelName = modelsToTry[i];
+    if (isModelInCooldown(`gemini:${modelName}`)) continue;
     try {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
       let currentContents = [...geminiContents];
@@ -3702,7 +3725,7 @@ async function callGeminiWithFallback(
         if (!res.ok) {
           const errBody = await res.text();
           lastError = `Gemini (${modelName}) HTTP ${res.status}: ${errBody.slice(0, 100)}`;
-          if (res.status === 503 || res.status === 429) await sleep(1200);
+          markModelCooldown(`gemini:${modelName}`, res.status);
           break;
         }
 
@@ -4292,20 +4315,17 @@ function formatUnifiedMemoriesForPrompt() {
 
 async function maybeAutoExtractMemory(userPromptText) {
   const txt = String(userPromptText || "").trim();
-  if (txt.length < 18 || txt.length > 450) return;
-  // Filtro rápido 0 tokens: solo intentar extraer si hay señales de hecho duradero del Señor Carlos
-  const hasDurableSignal =
-    /\b(?:mi\s+(?:materia|profesor|profe|proyecto|tesis|amigo|amiga|novia|primo|prima|t[ií]o|t[ií]a|hobby|carrera|semestre|horario|meta|objetivo|carro|moto|gym|gimnasio)|estoy\s+(?:viendo|cursando|trabajando\s+en|estudiando|desarrollando)|me\s+(?:gusta|encanta|interesa|cuesta)|vivo\s+en|estudio\s+en|mi\s+cumplea[ñn]os|prefiero\s+que)\b/i.test(
-      txt
-    );
-  if (!hasDurableSignal) return;
+  // Sin regex de temas: solo descartar mensajes demasiado cortos o largos y dejar que la IA decida semánticamente
+  if (txt.length < 16 || txt.length > 500) return;
   if (!GROQ_API_KEY && !GEMINI_API_KEY) return;
 
   try {
     const extractPrompt =
-      `Analiza este mensaje del Señor Carlos: "${txt}"\n` +
-      `Si contiene un hecho personal duradero útil para recordar en futuras sesiones (materias, proyectos, profesores, preferencias, gustos, personas, metas), responde SOLO un JSON válido: {"key":"tema_corto_snake_case","value":"hecho conciso en español"}.\n` +
-      `Si es solo una orden pasajera, pregunta o charla sin hecho duradero, responde SOLO: {"skip":true}`;
+      `Eres el módulo de memoria a largo plazo de LILA para el Señor Carlos.\n` +
+      `Mensaje del Señor Carlos: "${txt}"\n` +
+      `Evalúa por significado (sin depender de palabras clave): ¿este mensaje contiene un hecho personal duradero que valga la pena recordar en futuras conversaciones (ej. materias que cursa o debe repetir, proyectos, profesores, preferencias, gustos, planes futuros, personas/vínculos, trabajo, metas)?\n` +
+      `- Si SÍ contiene un hecho duradero, responde SOLO un JSON válido: {"key":"tema_corto_snake_case","value":"hecho conciso y completo en español"}\n` +
+      `- Si es solo una pregunta general, un comando puntual (clima, informe, hora, música, cálculo) o charla pasajera sin dato personal que guardar, responde SOLO: {"skip":true}`;
 
     let raw = "";
     if (GROQ_API_KEY) {
@@ -4318,14 +4338,36 @@ async function maybeAutoExtractMemory(userPromptText) {
             model: "llama-3.1-8b-instant",
             messages: [{ role: "user", content: extractPrompt }],
             temperature: 0.1,
-            max_tokens: 120,
+            max_tokens: 140,
           }),
         },
-        5000
+        6000
       );
       if (gRes.ok) {
         const gData = await gRes.json();
         raw = gData?.choices?.[0]?.message?.content || "";
+      }
+    }
+    // Respaldo con Gemini si Groq no devolvió texto
+    if (!raw && GEMINI_API_KEY) {
+      const gemUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
+        GEMINI_API_KEY
+      )}`;
+      const gemRes = await fetchWithTimeout(
+        gemUrl,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: extractPrompt }] }],
+            generationConfig: { temperature: 0.1, maxOutputTokens: 140 },
+          }),
+        },
+        6000
+      );
+      if (gemRes.ok) {
+        const gemData = await gemRes.json();
+        raw = (gemData?.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join(" ").trim();
       }
     }
     if (!raw) return;
@@ -4335,7 +4377,7 @@ async function maybeAutoExtractMemory(userPromptText) {
     if (parsed.skip || !parsed.key || !parsed.value) return;
 
     const mKey = String(parsed.key).trim().toLowerCase().replace(/[^a-z0-9_áéíóúñ]/g, "_").slice(0, 48);
-    const mVal = String(parsed.value).trim().slice(0, 220);
+    const mVal = String(parsed.value).trim().slice(0, 240);
     if (!mKey || !mVal) return;
 
     if (!cloudState.unifiedMemories || typeof cloudState.unifiedMemories !== "object") {
