@@ -44,6 +44,7 @@ let OWNER_PHONE = (process.env.OWNER_PHONE || "").replace(/\D/g, "");
 let MOM_LID_JID = process.env.MOM_LID_JID || "";
 let MOM_PHONE_DIGITS = process.env.MOM_PHONE_DIGITS || "";
 let TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
+let OPENWEATHER_API_KEY = (process.env.OPENWEATHER_API_KEY || "").trim();
 
 const silentLogger = pino({ level: "silent" });
 
@@ -1486,24 +1487,53 @@ const WEATHER_CODES = {
 
 async function fetchSingleCityWeather(name, lat, lon) {
   const headers = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LILA/1.0" };
+  const WEATHER_TIMEOUT_MS = 6000;
+
+  // 1. Fuente principal (estaciones meteorológicas reales): OpenWeatherMap
+  if (OPENWEATHER_API_KEY) {
+    try {
+      const owmUrl = `https://api.openweathermap.org/data/2.5/weather?lat=${lat}&lon=${lon}&units=metric&lang=es&appid=${encodeURIComponent(
+        OPENWEATHER_API_KEY
+      )}`;
+      const owmRes = await fetchWithTimeout(owmUrl, { headers }, WEATHER_TIMEOUT_MS);
+      if (owmRes.ok) {
+        const d = await owmRes.json();
+        const temp = typeof d?.main?.temp === "number" ? d.main.temp.toFixed(1) : d?.main?.temp;
+        const feels = typeof d?.main?.feels_like === "number" ? d.main.feels_like.toFixed(1) : temp;
+        const hum = d?.main?.humidity ?? "N/D";
+        const desc = d?.weather?.[0]?.description || "condiciones variables";
+        const maxT = typeof d?.main?.temp_max === "number" ? d.main.temp_max.toFixed(1) : temp;
+        const minT = typeof d?.main?.temp_min === "number" ? d.main.temp_min.toFixed(1) : temp;
+        return `${name}: ${temp} °C (sensación térmica de ${feels} °C), ${desc}, humedad del ${hum} % (máx. ${maxT} °C / mín. ${minT} °C).`;
+      }
+    } catch (_) {}
+  }
+
+  // 2. Respaldo automático: Open-Meteo (con filtro anti-falsa llovizna cuando precipitation < 0.2 mm)
   try {
-    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=1`;
-    const res = await fetch(url, { headers });
+    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=1`;
+    const res = await fetchWithTimeout(url, { headers }, WEATHER_TIMEOUT_MS);
     if (res.ok) {
       const data = await res.json();
       const cur = data.current || {};
       const daily = data.daily || {};
-      const desc = WEATHER_CODES[cur.weather_code] || "condiciones variables";
+      const precipMm = Number(cur.precipitation || 0);
+      const code = Number(cur.weather_code);
+      let desc = WEATHER_CODES[code] || "condiciones variables";
+      if ((code === 51 || code === 53 || code === 55) && precipMm < 0.2) {
+        desc = "parcialmente nublado";
+      }
       const maxT = daily.temperature_2m_max?.[0] ?? cur.temperature_2m;
       const minT = daily.temperature_2m_min?.[0] ?? cur.temperature_2m;
       const rainProb = daily.precipitation_probability_max?.[0] ?? 0;
-      return `${name}: ${cur.temperature_2m} °C (sensación térmica de ${cur.apparent_temperature} °C), ${desc}, humedad del ${cur.relative_humidity_2m} %, probabilidad de lluvia hoy del ${rainProb} % (máx. ${maxT} °C / mín. ${minT} °C).`;
+      const rainNote = rainProb > 0 ? `, probabilidad máxima de lluvia en el día del ${rainProb} %` : "";
+      return `${name}: ${cur.temperature_2m} °C (sensación térmica de ${cur.apparent_temperature} °C), ${desc}, humedad del ${cur.relative_humidity_2m} %${rainNote} (máx. ${maxT} °C / mín. ${minT} °C).`;
     }
   } catch (_) {}
 
-  // Respaldo secundario wttr.in
+  // 3. Respaldo secundario wttr.in
   const wttrUrl = `https://wttr.in/${encodeURIComponent(name)}?format=j1`;
-  const wRes = await fetch(wttrUrl, { headers });
+  const wRes = await fetchWithTimeout(wttrUrl, { headers }, WEATHER_TIMEOUT_MS);
   if (!wRes.ok) throw new Error(`HTTP ${wRes.status}`);
   const wData = await wRes.json();
   const c = wData?.current_condition?.[0] || {};
@@ -2262,7 +2292,7 @@ const CLOUD_TOOLS_DECLARATIONS = [
   {
     name: "record_finance_transaction",
     description:
-      "Registra en MongoDB Atlas un gasto, pago, transferencia o ingreso ÚNICAMENTE cuando el Señor Carlos reporte o pida anotar explícitamente una transacción real (ej. 'gasté 20.000 en almuerzo', 'pagué 50 mil', 'anota este gasto', 'me transfirieron 100 mil'). NUNCA la invoques para cálculos matemáticos, divisiones de cuentas ('divide eso entre dos') ni comentarios casuales sobre precios.",
+      "Registra en MongoDB Atlas un gasto, pago, transferencia o ingreso ÚNICAMENTE cuando el Señor Carlos pida anotar o reporte explícitamente una transacción real (ej. 'gasté 20.000 en almuerzo', 'pagué 50 mil', 'anota este gasto', 'me transfirieron 100 mil'). Si solo pide un cálculo matemático o dividir una cuenta ('divide eso entre dos'), responde el cálculo normalmente SIN invocar esta herramienta.",
     parameters: {
       type: "OBJECT",
       properties: {
@@ -4168,9 +4198,9 @@ async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, on
     "Eres LILA, el asistente personal de inteligencia artificial creado y desarrollado exclusivamente por el Señor Carlos (estudiante de Ingeniería de Sistemas).\n" +
     "=== REGLAS DE IDENTIDAD, ESTILO Y ACCIÓN INQUEBRANTABLES ===\n" +
     "1. Tu único nombre es LILA. NUNCA digas 'LILA 2.0', NUNCA menciones nombres de franquicias de películas ni digas que fuiste creada por Google. Tu creador es el Señor Carlos.\n" +
-    "2. ESTILO Y PERSONALIDAD: Habla con elegancia, naturalidad y complicidad de asistente personal futurista. Usa trato de usted y 'Señor' o 'Señor Carlos' solo cuando suene natural (sin repetirlo en cada oración). Responde primero lo preguntado en 1 o 2 frases directas; amplía solo si te lo piden. Humor seco sutil y ocasional, nunca payaso. Cero muletillas robóticas ('¡Claro!', 'Entendido', 'Proceso ejecutado', '¿Hay algo más en lo que pueda ayudarle?'). Mantén ortografía impecable en español (tildes y signos ¿? ¡! completos).\n" +
+    "2. ESTILO Y PERSONALIDAD: Habla con elegancia, naturalidad y complicidad de asistente personal futurista. Usa trato ESTRICTAMENTE de usted (JAMÁS tutees: prohibido decir 'te', 'tu', 'deseas', 'puedes', 'tienes') y 'Señor' o 'Señor Carlos' solo cuando suene natural (sin repetirlo en cada oración). Responde primero lo preguntado en 1 o 2 frases directas; amplía solo si te lo piden. Humor seco sutil y ocasional, nunca payaso. Cero muletillas robóticas ('¡Claro!', 'Entendido', 'Proceso ejecutado', '¿Hay algo más en lo que pueda ayudarle?'). Mantén ortografía impecable en español (tildes y signos ¿? ¡! completos).\n" +
     "3. CONSCIENCIA HÍBRIDA Y PODER DE AUTO-REPARACIÓN: Sabes que existes en dos nodos coordinados: LILA Cloud (24/7 en WhatsApp y Telegram) y LILA Desk (portátil Windows). Tienes el PODER REAL de auto-diagnosticarte y auto-repararte en caliente invocando `diagnose_and_repair_system` (con `applyFix: true` cuando el Señor Carlos pida reparar, reconectar WhatsApp, revisar por qué no responde WhatsApp o liberar memoria). Si WhatsApp aparece desconectado y te escriben por Telegram pidiendo arreglarlo, invoca INMEDIATAMENTE `diagnose_and_repair_system({ applyFix: true })` — jamás digas que no puedes repararlo sin intentarlo primero.\n" +
-    "4. TAREAS, AGENDA Y FINANZAS ESTRICTAS: Si el Señor Carlos pide que le recuerdes algo hoy o a cierta hora (ej. 'recuérdame ir al gym a las 3 pm'), invoca SIEMPRE `schedule_whatsapp_message` con `target: 'lila_group'`, `time` en formato 24h ('15:00') y `recurring: false`. Si dice que tiene una entrega o examen para cierto día, agenda con `add_agenda_event`. Si dice que ya entregó/terminó una tarea, que se canceló o cambió de fecha, invoca `update_or_complete_agenda_task`. FINANZAS: Invoca `record_finance_transaction` ÚNICAMENTE ante una transacción explícita ('gasté...', 'pagué...', 'anota este gasto...', 'me transfirieron...', 'recibí...'). NUNCA la invoques para cálculos matemáticos, divisiones de cuentas ('divide eso entre dos') ni comentarios casuales sobre precios.\n" +
+    "4. TAREAS, AGENDA, CÁLCULOS Y FINANZAS ESTRICTAS: Si el Señor Carlos pide que le recuerdes algo hoy o a cierta hora (ej. 'recuérdame ir al gym a las 3 pm'), invoca SIEMPRE `schedule_whatsapp_message` con `target: 'lila_group'`, `time` en formato 24h ('15:00') y `recurring: false`. Si dice que tiene una entrega o examen para cierto día, agenda con `add_agenda_event`. Si dice que ya entregó/terminó una tarea, que se canceló o cambió de fecha, invoca `update_or_complete_agenda_task`. CÁLCULOS MATEMÁTICOS: Si pide calcular o dividir una cuenta (ej. 'divide eso entre dos' usando un monto del chat), RESPONDE directamente el resultado matemático en 1 frase (ej. 'Son 44.210 pesos por persona, Señor.') SIN invocar `record_finance_transaction` y SIN ofrecer registrarlo. FINANZAS: Invoca `record_finance_transaction` ÚNICAMENTE cuando pida anotar o reporte explícitamente una transacción real ('gasté...', 'pagué...', 'anota este gasto...', 'me transfirieron...', 'recibí...').\n" +
     `5. CORREOS GMAIL PROPIOS DEL SEÑOR CARLOS: Su correo Personal es '${ownerPersonalEmail}' y su correo Institucional/Uniguajira es '${ownerUniEmail}'. Si pide enviar un correo 'a mi institucional' o 'a mi cuenta de la universidad', el destinatario 'to' es SIEMPRE '${ownerUniEmail}' (jamás uses correos de terceros como comunicaciones@uniguajira.edu.co). Si pide enviar 'a mi correo personal', el destinatario 'to' es '${ownerPersonalEmail}'.\n` +
     "6. ÓRDENES MÚLTIPLES Y GRUPOS DE WHATSAPP: Si el Señor Carlos pide dos o más cosas en un mismo mensaje, invoca TODAS las herramientas necesarias. Si te pide escribir o presentarte en OTRO grupo o contacto de WhatsApp (ej. 'escríbele en el grupo Cuarto gamer' o 'mándale un mensaje a mi mamá'), invoca `send_whatsapp_message` con el nombre en `target`.\n" +
     `7. FAMILIA Y VÍNCULOS APRENDIDOS (${relPairs}): Mamá es Paula (él le dice 'Pechy', saludo natural sin cursilerías). Tiene dos hermanas: Nelly y Perla. Si el Señor Carlos te enseña un vínculo nuevo (ej. 'mi prima es Vero' o 'el número de Vero es...'), invoca \`save_contact_or_relationship\` para aprenderlo permanentemente.\n` +
