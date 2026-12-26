@@ -388,7 +388,7 @@ function registerMobileApiV1Routes(app, deps) {
     if (!checkAuth(req, res)) return;
     try {
       const action = String(req.body?.action || "complete").trim().toLowerCase();
-      if (action === "create") {
+      if (action === "create" || action === "add") {
         const title = String(req.body?.title || "").trim();
         const dueDate = String(req.body?.dueDate || "").trim();
         const dueTime = String(req.body?.dueTime || "07:00").trim();
@@ -443,15 +443,16 @@ function registerMobileApiV1Routes(app, deps) {
         vol_up: { command: "__vol_up", power: false },
         vol_down: { command: "__vol_down", power: false },
         mute: { command: "__vol_mute", power: false },
-        battery: { command: "revisa la batería y el estado del sistema", power: false },
+        battery: { command: "__battery_status", power: false },
         shutdown: { command: "apaga el equipo", power: true },
         restart: { command: "reinicia el equipo", power: true },
         sleep: { command: "suspende el equipo", power: true },
       };
       let entry = actionMap[action];
       if (action === "set_volume") {
-        const lvl = Math.max(0, Math.min(100, Math.round(Number(req.body?.level))));
-        if (Number.isNaN(lvl)) {
+        const rawLvl = req.body?.level !== undefined ? req.body.level : req.body?.value;
+        const lvl = Math.max(0, Math.min(100, Math.round(Number(rawLvl))));
+        if (rawLvl === undefined || rawLvl === null || Number.isNaN(lvl)) {
           return res.status(400).json({ ok: false, error: "Nivel de volumen inválido (0-100)." });
         }
         entry = { command: `__vol_set:${lvl}`, power: false };
@@ -588,6 +589,80 @@ function registerMobileApiV1Routes(app, deps) {
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
     }
+  });
+
+  // 7. Reemplazo nativo de Pushbullet: recibe notificaciones desde LILA.apk (NotificationListenerService)
+  app.post("/api/v1/notifications", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const appName = String(req.body?.app || req.body?.packageName || "Android").trim().slice(0, 60);
+      const pkg = String(req.body?.packageName || "").trim().toLowerCase();
+      const title = String(req.body?.title || "").trim().slice(0, 120);
+      const text = String(req.body?.text || "").trim().slice(0, 400);
+      if (!title && !text) return res.status(400).json({ ok: false, error: "Notificación vacía." });
+
+      const combined = `${appName} ${pkg} ${title} ${text}`.toLowerCase();
+      let financeLogged = false;
+
+      // Auto-registro financiero instantáneo desde alertas de Nequi, Bancolombia, Daviplata o Nu
+      const isBankNotif = /\b(nequi|bancolombia|daviplata|davivienda|nu\b|bbva|bancodebogota)\b/i.test(combined);
+      if (isBankNotif) {
+        const { parseColombianAmount } = require("../services/ai_helpers");
+        const moneyMatch = `${title} ${text}`.match(/(?:\$|cop\s*)([\d.,]+(?:\s*(?:mil|k))?)/i);
+        const parsedAmt = moneyMatch ? parseColombianAmount(moneyMatch[1]) : 0;
+        if (parsedAmt >= 500) {
+          const isIncome = /\b(recibiste|te\s+envi[oó]|te\s+transfirieron|abono|consignaci[oó]n|ingreso)\b/i.test(combined);
+          await executeCloudToolCall("record_finance_transaction", {
+            amount: parsedAmt,
+            description: `${appName}: ${title || text}`.slice(0, 100),
+            type: isIncome ? "ingreso" : "gasto",
+          });
+          financeLogged = true;
+        }
+      }
+
+      // Reenviar en tiempo real a LILA Desk vía SSE (reemplaza a Pushbullet)
+      if (typeof deps.pushNotificationToDeskSse === "function") {
+        deps.pushNotificationToDeskSse({
+          app: appName,
+          packageName: pkg,
+          title,
+          text,
+          priority: isBankNotif ? 7 : 6,
+        });
+      }
+      return res.json({ ok: true, financeLogged });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // 8. Auto-actualizador OTA de LILA.apk (versión más reciente + enlace directo sin .zip)
+  app.get("/api/v1/app/latest", (req, res) => {
+    if (!checkAuth(req, res)) return;
+    const st = getCloudState() || {};
+    const latest = st.latestApk || {};
+    const version = String(process.env.LILA_APK_VERSION || latest.version || "1.2.0").trim();
+    const build = Number(process.env.LILA_APK_BUILD || latest.build || 3);
+    const downloadUrl = String(
+      process.env.LILA_APK_URL ||
+        latest.downloadUrl ||
+        "https://github.com/carlosu3008-lang/lila-mobile/releases/latest/download/LILA.apk"
+    ).trim();
+    return res.json({ ok: true, version, build, downloadUrl });
+  });
+
+  app.post("/api/v1/app/release", (req, res) => {
+    if (!checkAuth(req, res)) return;
+    const st = getCloudState();
+    st.latestApk = {
+      version: String(req.body?.version || "1.2.0").trim(),
+      build: Number(req.body?.build || 3),
+      downloadUrl: String(req.body?.downloadUrl || "").trim(),
+      updatedAt: new Date().toISOString(),
+    };
+    if (typeof deps.saveCloudState === "function") deps.saveCloudState();
+    return res.json({ ok: true, latestApk: st.latestApk });
   });
 }
 

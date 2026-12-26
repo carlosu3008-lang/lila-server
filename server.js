@@ -330,6 +330,21 @@ function pushClipboardToDeskSse(payloadOrText, source = "cloud") {
   return delivered;
 }
 
+function pushNotificationToDeskSse(notifObj) {
+  if (deskSseClients.size === 0 || !notifObj) return false;
+  const payload = `event: notification\ndata: ${JSON.stringify({ ...notifObj, ts: Date.now() })}\n\n`;
+  let delivered = false;
+  for (const res of [...deskSseClients]) {
+    try {
+      res.write(payload);
+      delivered = true;
+    } catch (_) {
+      deskSseClients.delete(res);
+    }
+  }
+  return delivered;
+}
+
 function isQuietHoursNow() {
   const { timeStr } = getColombiaNowParts();
   // Horario nocturno anti-molestia: 22:30 a 07:00 hora Colombia
@@ -6559,6 +6574,7 @@ registerMobileApiV1Routes(app, {
   getMongo: () => ({ connected: isMongoConnected, db: mongoDb }),
   getCloudState: () => cloudState,
   saveCloudState,
+  pushNotificationToDeskSse,
   getSchedules: () => schedules,
   getChatHistoryMap: () => chatHistoryByJid,
   getDeskStatusInfo,
