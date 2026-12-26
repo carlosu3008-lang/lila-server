@@ -6533,6 +6533,7 @@ registerMobileApiV1Routes(app, {
   getGeminiApiKey: () => GEMINI_API_KEY,
   getMongo: () => ({ connected: isMongoConnected, db: mongoDb }),
   getCloudState: () => cloudState,
+  saveCloudState,
   getSchedules: () => schedules,
   getChatHistoryMap: () => chatHistoryByJid,
   getDeskStatusInfo,

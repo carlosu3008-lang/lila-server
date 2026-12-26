@@ -104,12 +104,24 @@
           </div>
           <p id="dnd-detail" class="muted">Atención normal sin filtro automático.</p>
           <div class="chip-row">
-            <button class="chip" data-dnd-min="30">30 min</button>
-            <button class="chip" data-dnd-min="60">1 hora</button>
-            <button class="chip" data-dnd-min="120">2 horas</button>
-            <button class="chip" data-dnd-min="0">Indefinido</button>
+            <button class="chip" data-dnd-min="30" data-dnd-reason="ocupado">30 min</button>
+            <button class="chip" data-dnd-min="60" data-dnd-reason="en clase">1 hora</button>
+            <button class="chip" data-dnd-min="90" data-dnd-reason="entrenando en el gym">🏋️ Gym</button>
+            <button class="chip" data-dnd-min="480" data-dnd-reason="durmiendo">😴 Dormir</button>
+            <button class="chip" data-dnd-min="0" data-dnd-reason="en modo no molestar">Indefinido</button>
           </div>
+          <div id="dnd-inbox-list" class="list-stack" hidden></div>
           <button id="dnd-off-btn" class="btn-secondary full-width" hidden>Desactivar Modo No Molestar</button>
+        </div>
+
+        <div id="pc-control-wrapper">
+        <div class="card">
+          <div class="card-header">
+            <h2>Portapapeles Universal</h2>
+            <span id="pc-online-pill" class="badge">PC</span>
+          </div>
+          <p class="muted small">Envía en 1 toque lo copiado en su celular directo al Ctrl + V de Windows.</p>
+          <button id="btn-send-clipboard-pc" type="button" class="btn-primary full-width">📋 Enviar portapapeles al PC</button>
         </div>
 
         <div class="card">
@@ -155,6 +167,7 @@
             <button class="action-btn danger" data-laptop="shutdown" data-power="true">⏻ Apagar PC</button>
             <button class="action-btn danger" data-laptop="restart" data-power="true">🔄 Reiniciar PC</button>
           </div>
+        </div>
         </div>
 
         <div class="card">
@@ -226,6 +239,32 @@
           </form>
           <div id="agenda-list" class="list-stack">
             <p class="muted">Sin tareas pendientes.</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Notas Rápidas (24/7)</h2>
+            <span id="notes-count" class="badge">0</span>
+          </div>
+          <form id="quick-note-form" class="quick-form">
+            <div class="row-gap">
+              <input id="qn-text" type="text" placeholder="Guardar idea, dato o recordatorio rápido..." required />
+              <button type="submit" class="btn-primary compact-btn">Guardar</button>
+            </div>
+          </form>
+          <div id="notes-list" class="list-stack">
+            <p class="muted">Sin notas rápidas guardadas.</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Correos Recientes / OTP</h2>
+            <span id="emails-count" class="badge">0</span>
+          </div>
+          <div id="gmail-recent-list" class="list-stack">
+            <p class="muted">Sin correos recientes en caché.</p>
           </div>
         </div>
 

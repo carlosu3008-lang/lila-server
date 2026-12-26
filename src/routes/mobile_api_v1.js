@@ -221,6 +221,41 @@ function registerMobileApiV1Routes(app, deps) {
         } catch (_) {}
       }
 
+      // Últimos correos relevantes en caché (0 cuota extra a Google) con detección de código OTP
+      const rawEmails = Array.isArray(st.recentFetchedEmails) ? st.recentFetchedEmails : [];
+      const emails = rawEmails.slice(0, 6).map((em) => {
+        const subj = String(em.subject || "(sin asunto)");
+        const snip = String(em.snippet || "");
+        const combined = `${subj} ${snip}`;
+        const isOtpCtx = /\b(c[oó]digo|otp|verificaci[oó]n|token|clave\s+din[aá]mica|pin|verification|code|seguridad)\b/i.test(combined);
+        const otpMatch = isOtpCtx ? combined.match(/\b(\d{4,8})\b/) : null;
+        return {
+          id: String(em.id || ""),
+          account: String(em.account || "Personal"),
+          from: String(em.from || "").split("<")[0].replace(/["']/g, "").trim() || String(em.from || ""),
+          subject: subj,
+          snippet: snip.slice(0, 120),
+          otpCode: otpMatch ? otpMatch[1] : null,
+        };
+      });
+
+      // Notas rápidas 24/7 (Segundo Cerebro)
+      const rawNotes = Array.isArray(st.quickNotes) ? st.quickNotes : [];
+      const notes = rawNotes.slice(0, 15).map((n) => ({
+        id: String(n.id || ""),
+        text: String(n.text || ""),
+        category: String(n.category || "General"),
+        createdAt: String(n.createdAt || ""),
+      }));
+
+      const bmInbox = Array.isArray(bm.inbox)
+        ? bm.inbox.slice(-10).map((it) => ({
+            from: String(it.from || "Contacto"),
+            text: String(it.text || ""),
+            vip: Boolean(it.vip),
+          }))
+        : [];
+
       return res.json({
         ok: true,
         serverTime: { dateStr, timeStr, readable },
@@ -241,10 +276,13 @@ function registerMobileApiV1Routes(app, deps) {
           until: untilMs > 0 ? new Date(untilMs).toISOString() : null,
           minutesRemaining,
           handledCount: Number(bm.handledCount || 0),
+          inbox: bmInbox,
         },
         agenda,
         routines,
         finances,
+        emails,
+        notes,
       });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
@@ -470,6 +508,72 @@ function registerMobileApiV1Routes(app, deps) {
         type: isIncome ? "ingreso" : "gasto",
       });
       return res.json({ ok: true, amount, description, type: isIncome ? "income" : "expense", message });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // Borrar movimiento financiero en 1 toque desde la App Móvil
+  app.delete("/api/v1/actions/finance/:id", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const idStr = String(req.params?.id || "").trim();
+      if (!idStr) return res.status(400).json({ ok: false, error: "ID de movimiento inválido." });
+      const { connected, db } = getMongo();
+      if (!connected || !db) {
+        return res.status(503).json({ ok: false, error: "MongoDB no conectado." });
+      }
+      const { ObjectId } = require("mongodb");
+      if (!ObjectId.isValid(idStr)) {
+        return res.status(400).json({ ok: false, error: "Formato de ID inválido." });
+      }
+      const delRes = await db.collection("finances").deleteOne({ _id: new ObjectId(idStr) });
+      if (!delRes.deletedCount) {
+        return res.status(404).json({ ok: false, error: "Movimiento no encontrado." });
+      }
+      return res.json({ ok: true, deletedId: idStr, message: "Movimiento eliminado." });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // Notas rápidas 24/7 (Segundo Cerebro)
+  app.post("/api/v1/notes", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const text = String(req.body?.text || "").trim().slice(0, 500);
+      const category = String(req.body?.category || "General").trim().slice(0, 40) || "General";
+      if (!text) return res.status(400).json({ ok: false, error: "Escriba una nota antes de guardar." });
+      const st = getCloudState();
+      if (!Array.isArray(st.quickNotes)) st.quickNotes = [];
+      const { dateStr, timeStr } = getColombiaNowParts();
+      const note = {
+        id: "note_" + Date.now().toString(36),
+        text,
+        category,
+        createdAt: `${dateStr} ${timeStr}`,
+      };
+      st.quickNotes.unshift(note);
+      if (st.quickNotes.length > 50) st.quickNotes.length = 50;
+      if (typeof deps.saveCloudState === "function") deps.saveCloudState();
+      return res.json({ ok: true, note });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.delete("/api/v1/notes/:id", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const idStr = String(req.params?.id || "").trim();
+      const st = getCloudState();
+      if (!Array.isArray(st.quickNotes)) st.quickNotes = [];
+      const before = st.quickNotes.length;
+      st.quickNotes = st.quickNotes.filter((n) => String(n.id) !== idStr);
+      if (st.quickNotes.length !== before && typeof deps.saveCloudState === "function") {
+        deps.saveCloudState();
+      }
+      return res.json({ ok: true, deletedId: idStr });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
     }

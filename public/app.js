@@ -246,11 +246,23 @@
 
       $("st-ram").textContent = `${d.system?.ramMb || 0} / ${d.system?.ramLimitMb || 512} MB`;
 
-      // Modo No Molestar
+      // Módulo del portátil adaptativo según estado en línea
+      const pcWrap = $("pc-control-wrapper");
+      const pcPill = $("pc-online-pill");
+      if (pcWrap) {
+        pcWrap.style.opacity = d.desk?.online ? "1" : "0.55";
+      }
+      if (pcPill) {
+        pcPill.textContent = d.desk?.online ? "En línea ✅" : "PC Apagado";
+        pcPill.className = d.desk?.online ? "badge active-badge" : "badge";
+      }
+
+      // Modo No Molestar + vista de recados retenidos
       const bm = d.busyMode || {};
       const dndBadge = $("dnd-badge");
       const dndDetail = $("dnd-detail");
       const dndOffBtn = $("dnd-off-btn");
+      const dndInboxEl = $("dnd-inbox-list");
       if (bm.active) {
         dndBadge.textContent = bm.minutesRemaining ? `Activo (${bm.minutesRemaining} min)` : "Activo";
         dndBadge.className = "badge active-badge";
@@ -261,6 +273,21 @@
         dndBadge.className = "badge";
         dndDetail.textContent = "Atención normal sin filtro automático.";
         dndOffBtn.hidden = true;
+      }
+      if (dndInboxEl) {
+        const inboxItems = Array.isArray(bm.inbox) ? bm.inbox : [];
+        if (inboxItems.length > 0) {
+          dndInboxEl.hidden = false;
+          dndInboxEl.innerHTML = inboxItems
+            .map(
+              (it) =>
+                `<div class="list-row"><div class="list-main"><div class="list-title">${it.vip ? "❤️ " : "📌 "}${escapeHtml(it.from)}</div><div class="list-sub">${escapeHtml(it.text)}</div></div></div>`
+            )
+            .join("");
+        } else {
+          dndInboxEl.hidden = true;
+          dndInboxEl.innerHTML = "";
+        }
       }
 
       // Finanzas
@@ -281,7 +308,10 @@
               <div class="list-title">${escapeHtml(item.description)}</div>
               <div class="list-sub">${escapeHtml(item.dateStr || "")}</div>
             </div>
-            <strong class="${isInc ? "pos" : "neg"}">${isInc ? "+" : "-"}${formatCOP(item.amount)}</strong>
+            <div class="row-inline">
+              <strong class="${isInc ? "pos" : "neg"}">${isInc ? "+" : "-"}${formatCOP(item.amount)}</strong>
+              ${item.id ? `<button class="mini-action" data-delete-finance="${escapeHtml(item.id)}" title="Borrar movimiento">🗑️</button>` : ""}
+            </div>
           `;
           finRecent.appendChild(row);
         }
@@ -309,6 +339,57 @@
             <button class="mini-action" data-complete-task="${escapeHtml(t.id)}">✓ Listo</button>
           `;
           agendaList.appendChild(row);
+        }
+      }
+
+      // Notas rápidas 24/7
+      const notes = Array.isArray(d.notes) ? d.notes : [];
+      if ($("notes-count")) $("notes-count").textContent = String(notes.length);
+      const notesList = $("notes-list");
+      if (notesList) {
+        notesList.innerHTML = "";
+        if (notes.length === 0) {
+          notesList.innerHTML = `<p class="muted">Sin notas rápidas guardadas.</p>`;
+        } else {
+          for (const n of notes) {
+            const row = document.createElement("div");
+            row.className = "list-row";
+            row.innerHTML = `
+              <div class="list-main">
+                <div class="list-title">${escapeHtml(n.text)}</div>
+                <div class="list-sub">📝 ${escapeHtml(n.createdAt || "")}</div>
+              </div>
+              <button class="mini-action" data-delete-note="${escapeHtml(n.id)}" title="Borrar nota">🗑️</button>
+            `;
+            notesList.appendChild(row);
+          }
+        }
+      }
+
+      // Correos recientes + Copiar OTP en 1 toque
+      const emails = Array.isArray(d.emails) ? d.emails : [];
+      if ($("emails-count")) $("emails-count").textContent = String(emails.length);
+      const gmailList = $("gmail-recent-list");
+      if (gmailList) {
+        gmailList.innerHTML = "";
+        if (emails.length === 0) {
+          gmailList.innerHTML = `<p class="muted">Sin correos recientes en caché.</p>`;
+        } else {
+          for (const em of emails) {
+            const row = document.createElement("div");
+            row.className = "list-row";
+            const otpBtn = em.otpCode
+              ? `<button class="mini-action" data-copy-otp="${escapeHtml(em.otpCode)}">🔑 ${escapeHtml(em.otpCode)}</button>`
+              : "";
+            row.innerHTML = `
+              <div class="list-main">
+                <div class="list-title">[${escapeHtml(em.account)}] ${escapeHtml(em.subject)}</div>
+                <div class="list-sub">${escapeHtml(em.from)}</div>
+              </div>
+              ${otpBtn}
+            `;
+            gmailList.appendChild(row);
+          }
         }
       }
 
@@ -803,8 +884,89 @@
   $("diag-check-btn").addEventListener("click", () => runDiag(false));
   $("diag-fix-btn").addEventListener("click", () => runDiag(true));
 
-  // Delegación para completar tarea / cancelar rutina
+  // Portapapeles Universal (1 toque -> Ctrl + V en Windows vía SSE)
+  const clipPcBtn = $("btn-send-clipboard-pc");
+  if (clipPcBtn) {
+    clipPcBtn.addEventListener("click", async () => {
+      let clipText = "";
+      try {
+        if (navigator.clipboard && navigator.clipboard.readText) {
+          clipText = String((await navigator.clipboard.readText()) || "").trim();
+        }
+      } catch (_) {}
+      if (!clipText) {
+        clipText = String(prompt("Pegue el texto o enlace para enviarlo al portapapeles de su portátil:") || "").trim();
+      }
+      if (!clipText) return;
+      try {
+        await apiFetch("/api/v1/clipboard", {
+          method: "POST",
+          body: JSON.stringify({ text: clipText, source: "mobile_app" }),
+        });
+        showToast("📋 Enviado al portapapeles del PC (listo para Ctrl + V)", 2600);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+
+  // Notas rápidas 24/7 (Segundo Cerebro)
+  const quickNoteForm = $("quick-note-form");
+  if (quickNoteForm) {
+    quickNoteForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const inp = $("qn-text");
+      const text = String(inp?.value || "").trim();
+      if (!text) return;
+      try {
+        await apiFetch("/api/v1/notes", {
+          method: "POST",
+          body: JSON.stringify({ text }),
+        });
+        if (inp) inp.value = "";
+        showToast("Nota guardada 📝");
+        loadDashboard();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+
+  // Delegación para completar tarea / cancelar rutina / borrar finanzas / borrar nota / copiar OTP
   document.addEventListener("click", async (e) => {
+    const otpBtn = e.target.closest("[data-copy-otp]");
+    if (otpBtn) {
+      copyToClipboard(otpBtn.dataset.copyOtp);
+      return;
+    }
+
+    const delFinBtn = e.target.closest("[data-delete-finance]");
+    if (delFinBtn) {
+      const id = delFinBtn.dataset.deleteFinance;
+      if (!confirm("¿Eliminar este movimiento financiero?")) return;
+      try {
+        await apiFetch(`/api/v1/actions/finance/${encodeURIComponent(id)}`, { method: "DELETE" });
+        showToast("Movimiento eliminado 🗑️");
+        loadDashboard();
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
+
+    const delNoteBtn = e.target.closest("[data-delete-note]");
+    if (delNoteBtn) {
+      const id = delNoteBtn.dataset.deleteNote;
+      try {
+        await apiFetch(`/api/v1/notes/${encodeURIComponent(id)}`, { method: "DELETE" });
+        showToast("Nota eliminada");
+        loadDashboard();
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
+
     const taskBtn = e.target.closest("[data-complete-task]");
     if (taskBtn) {
       const id = taskBtn.dataset.completeTask;
