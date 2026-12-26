@@ -297,10 +297,27 @@ function pushMemoryToDeskSse(key, value) {
   }
 }
 
-function pushClipboardToDeskSse(text, source = "cloud") {
-  const clean = String(text || "").trim();
-  if (deskSseClients.size === 0 || !clean) return false;
-  const payload = `event: clipboard\ndata: ${JSON.stringify({ text: clean.slice(0, 8000), source, ts: Date.now() })}\n\n`;
+function pushClipboardToDeskSse(payloadOrText, source = "cloud") {
+  if (deskSseClients.size === 0) return false;
+  let dataObj = null;
+  if (typeof payloadOrText === "string") {
+    const clean = payloadOrText.trim();
+    if (!clean) return false;
+    dataObj = { text: clean.slice(0, 8000), source, ts: Date.now() };
+  } else if (payloadOrText && typeof payloadOrText === "object") {
+    const cleanTxt = String(payloadOrText.text || "").trim();
+    const imgB64 = String(payloadOrText.imageBase64 || "").trim();
+    const mimeType = String(payloadOrText.mimeType || "image/jpeg").trim();
+    if (!cleanTxt && !imgB64) return false;
+    dataObj = {
+      ...(cleanTxt ? { text: cleanTxt.slice(0, 8000) } : {}),
+      ...(imgB64 ? { imageBase64: imgB64.slice(0, 5 * 1024 * 1024), mimeType } : {}),
+      source: String(payloadOrText.source || source),
+      ts: Date.now(),
+    };
+  }
+  if (!dataObj) return false;
+  const payload = `event: clipboard\ndata: ${JSON.stringify(dataObj)}\n\n`;
   let delivered = false;
   for (const res of [...deskSseClients]) {
     try {
@@ -6500,7 +6517,7 @@ function startTelegramBot() {
   pollTelegramUpdates();
 }
 
-// Portapapeles Universal (Celular/App -> Portátil Windows en <200ms vía SSE)
+// Portapapeles Universal (Celular/App -> Portátil Windows en <200ms vía SSE: soporta texto e imágenes)
 app.post("/api/v1/clipboard", (req, res) => {
   const authHeader = String(req.headers.authorization || "");
   const bearer = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
@@ -6509,12 +6526,20 @@ app.post("/api/v1/clipboard", (req, res) => {
     return res.status(401).json({ ok: false, error: "Unauthorized" });
   }
   const text = String(req.body?.text || "").trim();
-  if (!text) return res.status(400).json({ ok: false, error: "Falta el campo 'text'." });
-  const delivered = pushClipboardToDeskSse(text, String(req.body?.source || "mobile_app"));
+  const imageBase64 = String(req.body?.imageBase64 || "").trim();
+  const mimeType = String(req.body?.mimeType || "image/jpeg").trim();
+  if (!text && !imageBase64) return res.status(400).json({ ok: false, error: "Falta 'text' o 'imageBase64'." });
+  const delivered = pushClipboardToDeskSse(
+    { text, imageBase64, mimeType, source: String(req.body?.source || "mobile_app") },
+    String(req.body?.source || "mobile_app")
+  );
   if (!delivered) {
     return res.status(503).json({ ok: false, error: "LILA Desk no está conectado en línea." });
   }
-  return res.json({ ok: true, message: "Copiado al portapapeles del portátil." });
+  return res.json({
+    ok: true,
+    message: imageBase64 ? "Imagen copiada al portapapeles del portátil." : "Copiado al portapapeles del portátil.",
+  });
 });
 
 // Registrar rutas unificadas del Bloque 4 (/api/memories, /api/busy-mode, /api/finances, /api/diagnose)
