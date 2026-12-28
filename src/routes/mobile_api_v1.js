@@ -652,8 +652,8 @@ function registerMobileApiV1Routes(app, deps) {
     if (!checkAuth(req, res)) return;
     const st = getCloudState() || {};
     const latest = st.latestApk || {};
-    const version = String(process.env.LILA_APK_VERSION || latest.version || "1.6.0").trim();
-    const build = Number(process.env.LILA_APK_BUILD || latest.build || 7);
+    const version = String(process.env.LILA_APK_VERSION || latest.version || "1.6.1").trim();
+    const build = Number(process.env.LILA_APK_BUILD || latest.build || 8);
     const downloadUrl = String(
       process.env.LILA_APK_URL ||
         latest.downloadUrl ||

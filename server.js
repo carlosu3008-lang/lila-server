@@ -6421,6 +6421,12 @@ async function pollGmailProactively() {
               ? `\n💰 *Registrado en Finanzas:* ${classification.financeData.type.toUpperCase()} de ${classification.financeData.amount}`
               : "";
             const alertText = `📧 *Nuevo Correo (${accName})*\n*De:* ${email.from}\n*Asunto:* ${email.subject}${otpLine}${finLine}\n\n🤖 *LILA:* ${summary}`;
+            pushMobileInboxAlert({
+              title: `📧 Correo (${accName}): ${email.subject}`,
+              body: alertText,
+              kind: "gmail",
+              addToChat: true,
+            });
             if (notifyJid) {
               try {
                 await safeSendMessage(notifyJid, { text: alertText });
@@ -6858,7 +6864,14 @@ app.post("/gmail-alert", requireAuth, async (req, res) => {
       "routine",
       false
     );
-    await safeSendMessage(notifyJid, { text: `📧 *Nuevo Correo (${account})*\n*De:* ${from}\n*Asunto:* ${subject}\n\n🤖 *LILA:* ${summary}` });
+    const deskMailAlert = `📧 *Nuevo Correo (${account})*\n*De:* ${from}\n*Asunto:* ${subject}\n\n🤖 *LILA:* ${summary}`;
+    pushMobileInboxAlert({
+      title: `📧 Correo (${account}): ${subject}`,
+      body: deskMailAlert,
+      kind: "gmail",
+      addToChat: true,
+    });
+    await safeSendMessage(notifyJid, { text: deskMailAlert });
     res.json({ success: true });
   } catch (e) {
     res.status(500).json({ success: false, error: e.message });
