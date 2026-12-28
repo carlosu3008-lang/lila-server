@@ -256,6 +256,11 @@ function registerMobileApiV1Routes(app, deps) {
           }))
         : [];
 
+      // Horario universitario + alarmas pendientes para Android
+      const universitySchedule = Array.isArray(st.universitySchedule) ? st.universitySchedule : [];
+      const pendingAndroidAlarms = Array.isArray(st.pendingAndroidAlarms) ? st.pendingAndroidAlarms : [];
+      const deviceStatus = st.deviceStatus || {};
+
       return res.json({
         ok: true,
         serverTime: { dateStr, timeStr, readable },
@@ -283,6 +288,9 @@ function registerMobileApiV1Routes(app, deps) {
         finances,
         emails,
         notes,
+        universitySchedule,
+        pendingAndroidAlarms,
+        deviceStatus,
       });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
@@ -642,14 +650,101 @@ function registerMobileApiV1Routes(app, deps) {
     if (!checkAuth(req, res)) return;
     const st = getCloudState() || {};
     const latest = st.latestApk || {};
-    const version = String(process.env.LILA_APK_VERSION || latest.version || "1.4.0").trim();
-    const build = Number(process.env.LILA_APK_BUILD || latest.build || 5);
+    const version = String(process.env.LILA_APK_VERSION || latest.version || "1.5.0").trim();
+    const build = Number(process.env.LILA_APK_BUILD || latest.build || 6);
     const downloadUrl = String(
       process.env.LILA_APK_URL ||
         latest.downloadUrl ||
         "https://github.com/carlosu3008-lang/lila-mobile/releases/latest/download/LILA.apk"
     ).trim();
     return res.json({ ok: true, version, build, downloadUrl });
+  });
+
+  // 9. Estado real de alarma Android + Detector de despertar real (ACTION_USER_PRESENT) + Horario U
+  app.post("/api/v1/device/status", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const st = getCloudState();
+      const nextAlarmMs = Number(req.body?.nextAlarmMs || 0);
+      const nextAlarmReadable = String(req.body?.nextAlarmReadable || "").trim().slice(0, 80);
+      st.deviceStatus = {
+        ...(st.deviceStatus || {}),
+        nextAlarmMs,
+        nextAlarmReadable,
+        updatedAt: new Date().toISOString(),
+      };
+      if (typeof deps.saveCloudState === "function") deps.saveCloudState();
+      return res.json({ ok: true });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post("/api/v1/device/wake", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const st = getCloudState();
+      const { dateStr: todayStr, timeStr } = getColombiaNowParts();
+      // Ventana real de despertar: >= 04:45 y <= 13:00 hora de Colombia (ignora chequeos de 2:00 a. m.)
+      if (timeStr < "04:45" || timeStr > "13:00") {
+        return res.json({ ok: true, triggered: false, reason: "outside_wake_window" });
+      }
+      if (st.lastMorningBriefingDate === todayStr) {
+        return res.json({ ok: true, triggered: false, reason: "already_sent_today" });
+      }
+      // Si estaba en Modo Dormir, desactivarlo limpiamente al despertar de verdad
+      if (st.busyMode?.active && /\b(dorm|descans|acost)\w*/i.test(String(st.busyMode.reason || ""))) {
+        await executeCloudToolCall("set_busy_mode", { active: false }).catch(() => {});
+      }
+      let briefing = "";
+      if (typeof deps.generateMorningBriefing === "function") {
+        briefing = await deps.generateMorningBriefing();
+        st.lastMorningBriefingDate = todayStr;
+        if (typeof deps.saveCloudState === "function") deps.saveCloudState();
+        const jid = typeof deps.getOwnerNotificationJid === "function" ? deps.getOwnerNotificationJid() : null;
+        if (jid && typeof deps.safeSendMessage === "function") {
+          await deps.safeSendMessage(jid, { text: briefing }).catch(() => {});
+        }
+        if (st.telegramChatId && typeof deps.sendTelegramMessage === "function") {
+          await deps.sendTelegramMessage(st.telegramChatId, briefing).catch(() => {});
+        }
+      }
+      return res.json({ ok: true, triggered: true, briefing });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post("/api/v1/alarms/consume", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const st = getCloudState();
+      const list = Array.isArray(st.pendingAndroidAlarms) ? [...st.pendingAndroidAlarms] : [];
+      if (list.length > 0) {
+        st.pendingAndroidAlarms = [];
+        if (typeof deps.saveCloudState === "function") deps.saveCloudState();
+      }
+      return res.json({ ok: true, alarms: list });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.delete("/api/v1/schedule/:id", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const idStr = String(req.params?.id || "").trim();
+      const st = getCloudState();
+      if (!Array.isArray(st.universitySchedule)) st.universitySchedule = [];
+      const before = st.universitySchedule.length;
+      st.universitySchedule = st.universitySchedule.filter((c) => String(c.id) !== idStr);
+      if (st.universitySchedule.length !== before && typeof deps.saveCloudState === "function") {
+        deps.saveCloudState();
+      }
+      return res.json({ ok: true, deletedId: idStr });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
   });
 
   app.post("/api/v1/app/release", (req, res) => {

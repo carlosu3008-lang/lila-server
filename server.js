@@ -2579,6 +2579,66 @@ const CLOUD_TOOLS_DECLARATIONS = [
       required: ["action"],
     },
   },
+  {
+    name: "manage_university_schedule",
+    description:
+      "Guarda, lista o elimina clases del horario universitario del Señor Carlos (puede usarse tras leer una foto del horario o por voz/texto).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        action: { type: "STRING", description: "'add', 'list', 'delete' o 'clear'." },
+        subject: { type: "STRING", description: "Nombre de la materia (ej. 'Estadística II')." },
+        day: { type: "STRING", description: "Día de la semana en español: lunes, martes, miercoles, jueves, viernes, sabado." },
+        startTime: { type: "STRING", description: "Hora de inicio en formato 24h HH:MM (ej. '07:00')." },
+        endTime: { type: "STRING", description: "Hora de fin en formato 24h HH:MM (ej. '09:00')." },
+        room: { type: "STRING", description: "Bloque y salón opcional (ej. 'Bloque B - Salón 204')." },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "manage_university_groups",
+    description:
+      "Registra, lista o quita grupos de WhatsApp académicos de la universidad para que LILA vigile cancelaciones de clase, cambios de salón o parciales.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        action: { type: "STRING", description: "'add', 'list' o 'delete'." },
+        groupName: { type: "STRING", description: "Nombre del grupo de WhatsApp (ej. 'Estadística II')." },
+        professorHint: { type: "STRING", description: "Nombre o número opcional del profesor." },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "manage_context_reminders",
+    description:
+      "Guarda, lista o borra recordatorios por contexto ('antes de dormir' o 'al despertar') para el Señor Carlos.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        action: { type: "STRING", description: "'add', 'list' o 'delete'." },
+        trigger: { type: "STRING", description: "'before_sleep' (antes de dormir) o 'on_wake' (al despertar)." },
+        text: { type: "STRING", description: "Texto del recordatorio." },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "schedule_android_alarm",
+    description:
+      "Programa una alarma real en el celular Android del Señor Carlos (a través de LILA Mobile) con respaldo anti-quedarse-dormido opcional.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        hour: { type: "INTEGER", description: "Hora en formato 24h (0 a 23)." },
+        minute: { type: "INTEGER", description: "Minuto (0 a 59)." },
+        label: { type: "STRING", description: "Etiqueta corta (ej. 'Gym', 'Clase Estadística')." },
+        backupEscalation: { type: "BOOLEAN", description: "true para activar respaldo anti-quedarse-dormido (+8 y +15 min)." },
+      },
+      required: ["hour", "minute"],
+    },
+  },
 ];
 
 function getMemoryAndUptimeSummary() {
@@ -3514,7 +3574,24 @@ async function executeCloudToolCall(name, args, context = {}) {
         reason
       );
       const reasonNote = isGeneric ? "" : ` (${reason})`;
-      return `Listo, Señor. Modo No Molestar activo${durText}${reasonNote}. Atenderé sus chats privados en silencio y solo lo interrumpiré si surge una urgencia.`;
+      let replyMsg = `Listo, Señor. Modo No Molestar activo${durText}${reasonNote}. Atenderé sus chats privados en silencio y solo lo interrumpiré si surge una urgencia.`;
+      // Si activa Modo Dormir antes de las 9:30 p.m., entregar recordatorios 'antes de dormir' y adelantar Resumen de Mañana
+      if (/\b(dorm|descans|acost)\w*/i.test(reason)) {
+        const { dateStr: todayD } = getColombiaNowParts();
+        const beforeSleep = (cloudState.contextReminders || []).filter((r) => r.trigger === "before_sleep");
+        if (beforeSleep.length > 0) {
+          replyMsg +=
+            "\n\n📌 *Antes de dormir me pidió recordarle:*\n" +
+            beforeSleep.map((r) => `• ${r.text}`).join("\n");
+          cloudState.contextReminders = (cloudState.contextReminders || []).filter((r) => r.trigger !== "before_sleep");
+        }
+        if (cloudState.lastNightlyPrepDate !== todayD) {
+          cloudState.lastNightlyPrepDate = todayD;
+          replyMsg += "\n\n" + generateNightlyPrepBriefing();
+        }
+        saveCloudState(true);
+      }
+      return replyMsg;
     }
     case "get_daily_briefing": {
       return await generateMorningBriefing();
@@ -3680,6 +3757,160 @@ async function executeCloudToolCall(name, args, context = {}) {
         "Notas rápidas actuales del Señor Carlos:\n" +
         cloudState.quickNotes.slice(0, 15).map((n) => `- [${n.category || "General"}] ${n.text} (${n.createdAt || ""})`).join("\n")
       );
+    }
+    case "manage_university_schedule": {
+      const sAct = String(args?.action || "list").trim().toLowerCase();
+      if (!Array.isArray(cloudState.universitySchedule)) cloudState.universitySchedule = [];
+      const normDay = (d) =>
+        String(d || "")
+          .toLowerCase()
+          .normalize("NFD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .trim();
+      if (sAct === "clear") {
+        cloudState.universitySchedule = [];
+        saveCloudState(true);
+        return "Horario universitario limpiado por completo, Señor Carlos.";
+      }
+      if (sAct === "add" || sAct === "save") {
+        const subject = String(args?.subject || "").trim().slice(0, 100);
+        const day = normDay(args?.day);
+        const startTime = String(args?.startTime || "").trim().slice(0, 10);
+        const endTime = String(args?.endTime || "").trim().slice(0, 10);
+        const room = String(args?.room || "").trim().slice(0, 80);
+        if (!subject || !day || !startTime) {
+          return "Indique materia, día de la semana y hora de inicio (ej. martes, 07:00).";
+        }
+        const item = {
+          id: "cls_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
+          subject,
+          day,
+          startTime,
+          endTime: endTime || "",
+          room,
+        };
+        cloudState.universitySchedule.push(item);
+        saveCloudState(true);
+        return `Clase guardada en su horario: ${subject} (${day} ${startTime}${endTime ? `-${endTime}` : ""}${room ? ` · ${room}` : ""}).`;
+      }
+      if (sAct === "delete" || sAct === "remove") {
+        const q = String(args?.subject || args?.day || "").trim().toLowerCase();
+        const before = cloudState.universitySchedule.length;
+        cloudState.universitySchedule = cloudState.universitySchedule.filter(
+          (c) => !String(c.subject || "").toLowerCase().includes(q) && String(c.id) !== q
+        );
+        const removed = before - cloudState.universitySchedule.length;
+        if (removed > 0) {
+          saveCloudState(true);
+          return `Eliminada(s) ${removed} clase(s) de su horario.`;
+        }
+        return `No encontré ninguna clase que coincida con '${q}'.`;
+      }
+      if (cloudState.universitySchedule.length === 0) return "Aún no tiene clases registradas en su horario universitario.";
+      return (
+        "Horario universitario registrado:\n" +
+        cloudState.universitySchedule
+          .map((c) => `- ${c.day}: ${c.startTime}${c.endTime ? `-${c.endTime}` : ""} · ${c.subject}${c.room ? ` (${c.room})` : ""}`)
+          .join("\n")
+      );
+    }
+    case "manage_university_groups": {
+      const gAct = String(args?.action || "list").trim().toLowerCase();
+      if (!Array.isArray(cloudState.universityGroups)) cloudState.universityGroups = [];
+      const gName = String(args?.groupName || "").trim().slice(0, 100);
+      const prof = String(args?.professorHint || "").trim().slice(0, 80);
+      if (gAct === "add" || gAct === "save") {
+        if (!gName) return "Indique el nombre del grupo de WhatsApp de la universidad.";
+        const resolvedJid = resolveContactJid(gName) || "";
+        const exists = cloudState.universityGroups.find(
+          (g) => String(g.name || "").toLowerCase() === gName.toLowerCase()
+        );
+        if (exists) {
+          if (prof) exists.professorHint = prof;
+          if (resolvedJid) exists.jid = resolvedJid;
+        } else {
+          cloudState.universityGroups.push({ name: gName, jid: resolvedJid, professorHint: prof });
+        }
+        saveCloudState(true);
+        return `Grupo universitario '${gName}' registrado en mi vigía académica.${prof ? ` Profesor registrado: ${prof}.` : ""}`;
+      }
+      if (gAct === "delete" || gAct === "remove") {
+        const before = cloudState.universityGroups.length;
+        cloudState.universityGroups = cloudState.universityGroups.filter(
+          (g) => !String(g.name || "").toLowerCase().includes(gName.toLowerCase())
+        );
+        if (cloudState.universityGroups.length < before) {
+          saveCloudState(true);
+          return `Grupo '${gName}' retirado de la vigía universitaria.`;
+        }
+        return `No encontré el grupo '${gName}' en la lista académica.`;
+      }
+      if (cloudState.universityGroups.length === 0) return "No tiene grupos universitarios registrados todavía.";
+      return (
+        "Grupos universitarios vigilados:\n" +
+        cloudState.universityGroups
+          .map((g) => `- ${g.name}${g.professorHint ? ` (Prof: ${g.professorHint})` : ""}`)
+          .join("\n")
+      );
+    }
+    case "manage_context_reminders": {
+      const rAct = String(args?.action || "list").trim().toLowerCase();
+      const trigRaw = String(args?.trigger || "before_sleep").trim().toLowerCase();
+      const trigger = /despert|wake|ma[ñn]ana/.test(trigRaw) ? "on_wake" : "before_sleep";
+      const rText = String(args?.text || "").trim().slice(0, 300);
+      if (!Array.isArray(cloudState.contextReminders)) cloudState.contextReminders = [];
+      if (rAct === "add" || rAct === "save") {
+        if (!rText) return "Indique qué desea que le recuerde, Señor Carlos.";
+        cloudState.contextReminders.push({
+          id: "ctx_" + Date.now().toString(36),
+          trigger,
+          text: rText,
+          createdAt: new Date().toISOString(),
+        });
+        saveCloudState(true);
+        const lbl = trigger === "on_wake" ? "al despertar" : "antes de dormir";
+        return `Recordatorio guardado para ${lbl}: "${rText}".`;
+      }
+      if (rAct === "delete" || rAct === "remove") {
+        const before = cloudState.contextReminders.length;
+        cloudState.contextReminders = cloudState.contextReminders.filter(
+          (r) => !String(r.text || "").toLowerCase().includes(rText.toLowerCase())
+        );
+        if (cloudState.contextReminders.length < before) {
+          saveCloudState(true);
+          return `Recordatorio eliminado.`;
+        }
+        return "No encontré un recordatorio que coincida.";
+      }
+      if (cloudState.contextReminders.length === 0) return "No tiene recordatorios por contexto pendientes.";
+      return (
+        "Recordatorios por contexto:\n" +
+        cloudState.contextReminders
+          .map((r) => `- [${r.trigger === "on_wake" ? "Al despertar" : "Antes de dormir"}] ${r.text}`)
+          .join("\n")
+      );
+    }
+    case "schedule_android_alarm": {
+      const hour = Math.max(0, Math.min(23, Number(args?.hour)));
+      const minute = Math.max(0, Math.min(59, Number(args?.minute || 0)));
+      if (Number.isNaN(hour)) return "Indique una hora válida (0 a 23).";
+      const label = String(args?.label || "Alarma LILA").trim().slice(0, 60);
+      const backupEscalation = args?.backupEscalation !== false;
+      if (!Array.isArray(cloudState.pendingAndroidAlarms)) cloudState.pendingAndroidAlarms = [];
+      const alarmObj = {
+        id: "alm_" + Date.now().toString(36),
+        hour,
+        minute,
+        label,
+        backupEscalation,
+        createdAt: new Date().toISOString(),
+      };
+      cloudState.pendingAndroidAlarms.push(alarmObj);
+      if (cloudState.pendingAndroidAlarms.length > 10) cloudState.pendingAndroidAlarms.shift();
+      saveCloudState(true);
+      const hh = String(hour).padStart(2, "0");
+      const mm = String(minute).padStart(2, "0");
+      return `Alarma programada para las ${hh}:${mm} (${label})${backupEscalation ? " con respaldo anti-quedarse-dormido (+8 y +15 min)" : ""}. LILA Mobile la activará en el Reloj de su celular al sincronizar.`;
     }
     default:
       return `Herramienta ${name} no reconocida.`;
@@ -4233,6 +4464,168 @@ async function downloadWhatsAppImageBase64(msg, innerMsg) {
   }
 }
 
+function getWeekdayNameColombia(offsetDays = 0) {
+  const days = ["domingo", "lunes", "martes", "miercoles", "jueves", "viernes", "sabado"];
+  const nowCol = new Date(Date.now() - 5 * 60 * 60 * 1000 + offsetDays * 86400000);
+  return days[nowCol.getUTCDay()];
+}
+
+function getClassesForDay(dayName) {
+  const norm = String(dayName || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim();
+  const list = Array.isArray(cloudState.universitySchedule) ? cloudState.universitySchedule : [];
+  return list
+    .filter((c) => String(c.day || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim() === norm)
+    .sort((a, b) => String(a.startTime || "").localeCompare(String(b.startTime || "")));
+}
+
+function subtractMinutesHHMM(hhmm, minsToSub) {
+  const m = String(hhmm || "").match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  let total = parseInt(m[1], 10) * 60 + parseInt(m[2], 10) - minsToSub;
+  if (total < 0) total += 1440;
+  return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+}
+
+function generateNightlyPrepBriefing() {
+  const { dateStr: todayStr } = getColombiaNowParts();
+  const tomorrowStr = addDaysToDateStr(todayStr, 1);
+  const tomorrowDay = getWeekdayNameColombia(1);
+  const tomorrowClasses = getClassesForDay(tomorrowDay);
+  const tomorrowTasks = (cloudState.agendaTasks || []).filter((t) => !t.completed && t.dueDate === tomorrowStr);
+
+  const lines = [`🌙 *Preparación de Mañana (${tomorrowDay}, ${tomorrowStr})*`];
+  if (tomorrowClasses.length > 0) {
+    lines.push(
+      "\n🎓 *Clases de mañana:*\n" +
+        tomorrowClasses
+          .map((c) => `• ${c.startTime}${c.endTime ? `-${c.endTime}` : ""} — *${c.subject}*${c.room ? ` (${c.room})` : ""}`)
+          .join("\n")
+    );
+    const suggestedAlarm = subtractMinutesHHMM(tomorrowClasses[0].startTime, 90);
+    const devSt = cloudState.deviceStatus || {};
+    const nextMs = Number(devSt.nextAlarmMs || 0);
+    const hasTomorrowAlarm = nextMs > Date.now() && nextMs - Date.now() < 20 * 3600 * 1000;
+    if (!hasTomorrowAlarm && suggestedAlarm) {
+      lines.push(
+        `\n⏰ *Alarma:* Veo que no tiene ninguna alarma activa para mañana temprano. Su primera clase es a las ${tomorrowClasses[0].startTime}; ¿le programo la alarma a las *${suggestedAlarm}* (1h 30m antes)?`
+      );
+    } else if (hasTomorrowAlarm) {
+      lines.push(`\n⏰ *Alarma activa detectada:* ${devSt.nextAlarmReadable || "programada en su celular"}.`);
+    }
+  } else {
+    lines.push("\n🎓 Mañana no tiene clases registradas en su horario.");
+  }
+
+  if (tomorrowTasks.length > 0) {
+    lines.push("\n📚 *Entregas / compromisos mañana:*\n" + tomorrowTasks.map((t) => `• *${t.title}*`).join("\n"));
+  }
+  const activeNotes = (cloudState.quickNotes || []).slice(0, 3);
+  if (activeNotes.length > 0) {
+    lines.push("\n📝 *Notas activas:* " + activeNotes.map((n) => n.text).join(" | "));
+  }
+  return lines.join("\n");
+}
+
+// Vigía semántico de grupos universitarios (solo corre en grupos registrados por el Señor Carlos)
+async function watchUniversityGroupMessage({ remoteJid, groupName, senderName, cleanText }) {
+  try {
+    const uGroups = Array.isArray(cloudState.universityGroups) ? cloudState.universityGroups : [];
+    if (uGroups.length === 0 || !cleanText || cleanText.length < 8) return;
+    const lowG = String(groupName || "").toLowerCase();
+    const matched = uGroups.find(
+      (g) =>
+        (g.jid && g.jid === remoteJid) ||
+        (g.name && lowG && (lowG.includes(String(g.name).toLowerCase()) || String(g.name).toLowerCase().includes(lowG)))
+    );
+    if (!matched) return;
+
+    const { dateStr: todayStr, timeStr } = getColombiaNowParts();
+    const prompt =
+      `Eres un clasificador académico estricto para un estudiante universitario. Hoy es ${todayStr} (${timeStr}).\n` +
+      `Grupo: "${matched.name}" | Remitente: "${senderName}" | Mensaje: "${cleanText}"\n` +
+      `Responde SOLO JSON válido: {"relevant": false} si es charla normal/chiste/saludo.\n` +
+      `Si habla de cancelación de clase, cambio de salón/hora, o un parcial/taller/entrega con fecha, responde:\n` +
+      `{"relevant": true, "kind": "cancellation"|"room_change"|"exam_or_assignment", "summary": "resumen 1 frase", "dueDate": "YYYY-MM-DD o vacio", "title": "titulo corto si es parcial/taller"}`;
+
+    let raw = "";
+    if (GROQ_API_KEY) {
+      const r = await fetchWithTimeout(
+        "https://api.groq.com/openai/v1/chat/completions",
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${GROQ_API_KEY}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: "llama-3.1-8b-instant",
+            temperature: 0,
+            max_tokens: 180,
+            messages: [{ role: "user", content: prompt }],
+          }),
+        },
+        7000
+      );
+      if (r.ok) {
+        const d = await r.json();
+        raw = d?.choices?.[0]?.message?.content || "";
+      }
+    }
+    const m = raw.match(/\{[\s\S]*\}/);
+    if (!m) return;
+    const parsed = JSON.parse(m[0]);
+    if (!parsed || !parsed.relevant) return;
+
+    const kind = String(parsed.kind || "room_change");
+    const summary = String(parsed.summary || cleanText.slice(0, 140)).trim();
+
+    if (kind === "exam_or_assignment" && parsed.title) {
+      const due = /^\d{4}-\d{2}-\d{2}$/.test(String(parsed.dueDate || "")) ? parsed.dueDate : addDaysToDateStr(todayStr, 2);
+      createAgendaEventWithReminders({
+        title: `${matched.name}: ${parsed.title}`.slice(0, 110),
+        dueDate: due,
+        notes: `Detectado en grupo (${senderName}): "${cleanText.slice(0, 120)}"`,
+      });
+      const msgOut = `🎓 *Vigía U (${matched.name}):* Agendé automáticamente *${parsed.title}* para el ${due} según mensaje de ${senderName}: "${cleanText.slice(0, 160)}". Si desea cambiarlo o quitarlo, solo dígame.`;
+      if (!cloudState.busyMode?.active && !isQuietHoursNow()) {
+        const jidOut = getOwnerNotificationJid();
+        if (jidOut) await safeSendMessage(jidOut, { text: msgOut }).catch(() => {});
+      } else {
+        if (!Array.isArray(cloudState.morningPriorityAlerts)) cloudState.morningPriorityAlerts = [];
+        cloudState.morningPriorityAlerts.push({ group: matched.name, sender: senderName, text: cleanText.slice(0, 200), kind, time: timeStr, dateStr: todayStr });
+        saveCloudState();
+      }
+      return;
+    }
+
+    // Cancelación o cambio de salón: Modo Seguro (NUNCA apaga alarmas sola; alerta prioritaria con cita literal)
+    const alertObj = {
+      group: matched.name,
+      sender: senderName,
+      text: cleanText.slice(0, 220),
+      summary,
+      kind,
+      time: timeStr,
+      dateStr: todayStr,
+    };
+    if (!Array.isArray(cloudState.morningPriorityAlerts)) cloudState.morningPriorityAlerts = [];
+    cloudState.morningPriorityAlerts.push(alertObj);
+    if (cloudState.morningPriorityAlerts.length > 10) cloudState.morningPriorityAlerts.shift();
+    saveCloudState(true);
+
+    if (!cloudState.busyMode?.active && !isQuietHoursNow()) {
+      const jidOut = getOwnerNotificationJid();
+      if (jidOut) {
+        const icon = kind === "cancellation" ? "🚨" : "🏫";
+        await safeSendMessage(jidOut, {
+          text: `${icon} *Aviso Académico (${matched.name}):* ${senderName} escribió (${timeStr}):\n"${cleanText.slice(0, 220)}"`,
+        }).catch(() => {});
+      }
+    }
+  } catch (_) {}
+}
+
 // --- INFORME EJECUTIVO MATUTINO AUTOMÁTICO (BRIEFING DIARIO) ---
 async function generateMorningBriefing() {
   const { dateStr: todayStr, readable } = getColombiaNowParts();
@@ -4346,10 +4739,43 @@ async function generateMorningBriefing() {
       : `⏰ Saludo a su mamá (Pechy) programado para las ${momRoutine.time}.`
     : "Sin rutina matutina activa.";
 
+  const todayDayName = getWeekdayNameColombia(0);
+  const todayClasses = getClassesForDay(todayDayName);
+  const classesBlock =
+    todayClasses.length > 0
+      ? `\n\n🎓 *Clases de hoy (${todayDayName}):*\n` +
+        todayClasses
+          .map((c) => `• ${c.startTime}${c.endTime ? `-${c.endTime}` : ""} — *${c.subject}*${c.room ? ` (${c.room})` : ""}`)
+          .join("\n")
+      : "";
+
+  let priorityAlertsBlock = "";
+  if (Array.isArray(cloudState.morningPriorityAlerts) && cloudState.morningPriorityAlerts.length > 0) {
+    priorityAlertsBlock =
+      "🚨 *AVISOS ACADÉMICOS DE MADRUGADA (PRIORIDAD):*\n" +
+      cloudState.morningPriorityAlerts
+        .map((a) => `• *[${a.group}] ${a.sender} (${a.time}):* "${a.text}"`)
+        .join("\n") +
+      "\n\n";
+    cloudState.morningPriorityAlerts = [];
+    saveCloudState();
+  }
+
+  let onWakeBlock = "";
+  const wakeRems = (cloudState.contextReminders || []).filter((r) => r.trigger === "on_wake");
+  if (wakeRems.length > 0) {
+    onWakeBlock = "\n\n📌 *Recordatorios al despertar:*\n" + wakeRems.map((r) => `• ${r.text}`).join("\n");
+    cloudState.contextReminders = (cloudState.contextReminders || []).filter((r) => r.trigger !== "on_wake");
+    saveCloudState();
+  }
+
   return (
     `☀️ *Resumen Matutino — ${readable}*\n\n` +
-    `🌤️ *Clima:*\n${weatherText}\n\n` +
-    `📚 *Agenda (${pendingTasks.length}):*\n${agendaSection}\n\n` +
+    priorityAlertsBlock +
+    `🌤️ *Clima:*\n${weatherText}` +
+    classesBlock +
+    onWakeBlock +
+    `\n\n📚 *Agenda (${pendingTasks.length}):*\n${agendaSection}\n\n` +
     `💰 *Finanzas:* ${financeWeekLine}\n\n` +
     `📧 *Correos relevantes:*\n${mailSection}${overnightBlock}${spamBlock}\n\n` +
     `❤️ *Familia:* ${momStatus}\n\n` +
@@ -5350,6 +5776,18 @@ async function startWhatsApp() {
           );
         }
 
+        // Vigía académica en segundo plano SOLO para grupos registrados en cloudState.universityGroups
+        if (isGroup && !msg.key.fromMe && msgAgeSeconds <= 120 && !isCommandForLila) {
+          const gName =
+            Object.entries(cloudState.learnedContacts || {}).find(([, v]) => v === remoteJid)?.[0] || "";
+          watchUniversityGroupMessage({
+            remoteJid,
+            groupName: gName,
+            senderName: pushName,
+            cleanText,
+          }).catch(() => {});
+        }
+
         // Guardar en memoria y en chat_logs de MongoDB (solo textos relevantes; con TTL automático de 7 días para no llenar MongoDB/Render)
         if (!msg.key.fromMe && msgAgeSeconds <= 120) {
           const isTinyGroupNoise = isGroup && cleanText.length <= 2 && !isVoiceNoteCommand;
@@ -5619,6 +6057,31 @@ async function evaluateSchedules() {
           }
         } catch (bErr) {
           console.error("[LILA] Error generando Informe Matutino:", bErr.message);
+        }
+      }
+    }
+
+    // 0b. Resumen Nocturno Automático (21:30 hora de Colombia, si el Señor Carlos no activó 'Dormir' antes)
+    if (
+      cloudState.lastNightlyPrepDate !== todayStr &&
+      isTimeWithinMinutesWindow("21:30", currentHHMM, 25) &&
+      !(cloudState.busyMode?.active && /\b(dorm|descans|acost)\w*/i.test(String(cloudState.busyMode.reason || "")))
+    ) {
+      const notifyJidN = hasWa ? getOwnerNotificationJid() : null;
+      if (notifyJidN || hasTg) {
+        try {
+          let nightlyText = generateNightlyPrepBriefing();
+          const beforeSleepRems = (cloudState.contextReminders || []).filter((r) => r.trigger === "before_sleep");
+          if (beforeSleepRems.length > 0) {
+            nightlyText += "\n\n📌 *Recordatorios antes de dormir:*\n" + beforeSleepRems.map((r) => `• ${r.text}`).join("\n");
+          }
+          if (notifyJidN) await safeSendMessage(notifyJidN, { text: nightlyText }).catch(() => {});
+          if (hasTg) await sendTelegramMessage(cloudState.telegramChatId, nightlyText).catch(() => {});
+          cloudState.lastNightlyPrepDate = todayStr;
+          saveCloudState();
+          console.log(`[LILA] 🌙 Resumen Nocturno enviado (${todayStr}).`);
+        } catch (nErr) {
+          console.error("[LILA] Error enviando Resumen Nocturno:", nErr.message);
         }
       }
     }
@@ -6644,6 +7107,10 @@ registerMobileApiV1Routes(app, {
   getCloudState: () => cloudState,
   saveCloudState,
   pushNotificationToDeskSse,
+  generateMorningBriefing,
+  getOwnerNotificationJid,
+  safeSendMessage,
+  sendTelegramMessage,
   getSchedules: () => schedules,
   getChatHistoryMap: () => chatHistoryByJid,
   getDeskStatusInfo,
