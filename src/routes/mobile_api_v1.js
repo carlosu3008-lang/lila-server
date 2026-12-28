@@ -256,9 +256,10 @@ function registerMobileApiV1Routes(app, deps) {
           }))
         : [];
 
-      // Horario universitario + alarmas pendientes para Android
+      // Horario universitario + alarmas pendientes + lugares inteligentes
       const universitySchedule = Array.isArray(st.universitySchedule) ? st.universitySchedule : [];
       const pendingAndroidAlarms = Array.isArray(st.pendingAndroidAlarms) ? st.pendingAndroidAlarms : [];
+      const savedPlaces = Array.isArray(st.savedPlaces) ? st.savedPlaces : [];
       const deviceStatus = st.deviceStatus || {};
 
       return res.json({
@@ -290,6 +291,7 @@ function registerMobileApiV1Routes(app, deps) {
         notes,
         universitySchedule,
         pendingAndroidAlarms,
+        savedPlaces,
         deviceStatus,
       });
     } catch (err) {
@@ -650,8 +652,8 @@ function registerMobileApiV1Routes(app, deps) {
     if (!checkAuth(req, res)) return;
     const st = getCloudState() || {};
     const latest = st.latestApk || {};
-    const version = String(process.env.LILA_APK_VERSION || latest.version || "1.5.0").trim();
-    const build = Number(process.env.LILA_APK_BUILD || latest.build || 6);
+    const version = String(process.env.LILA_APK_VERSION || latest.version || "1.6.0").trim();
+    const build = Number(process.env.LILA_APK_BUILD || latest.build || 7);
     const downloadUrl = String(
       process.env.LILA_APK_URL ||
         latest.downloadUrl ||
@@ -745,6 +747,144 @@ function registerMobileApiV1Routes(app, deps) {
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
     }
+  });
+
+  // 10. Lugares Inteligentes (Geocercas + Wi-Fi + Audífonos Bluetooth + Recordatorios por lugar)
+  app.get("/api/v1/places", (req, res) => {
+    if (!checkAuth(req, res)) return;
+    const st = getCloudState();
+    return res.json({ ok: true, places: Array.isArray(st.savedPlaces) ? st.savedPlaces : [] });
+  });
+
+  app.post("/api/v1/places", (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const name = String(req.body?.name || "").trim().slice(0, 60);
+      const category = String(req.body?.category || "otro").trim().toLowerCase().slice(0, 24);
+      const lat = Number(req.body?.lat || 0);
+      const lng = Number(req.body?.lng || 0);
+      const radiusMeters = Math.max(60, Math.min(1000, Number(req.body?.radiusMeters || 140)));
+      const wifiSsid = String(req.body?.wifiSsid || "").trim().slice(0, 64);
+      if (!name) return res.status(400).json({ ok: false, error: "Indique un nombre para el lugar." });
+      const st = getCloudState();
+      if (!Array.isArray(st.savedPlaces)) st.savedPlaces = [];
+      const existing = st.savedPlaces.find((p) => String(p.name).toLowerCase() === name.toLowerCase());
+      const placeObj = {
+        id: existing ? existing.id : "plc_" + Date.now().toString(36),
+        name,
+        category,
+        lat,
+        lng,
+        radiusMeters,
+        wifiSsid,
+        updatedAt: new Date().toISOString(),
+      };
+      if (existing) {
+        Object.assign(existing, placeObj);
+      } else {
+        st.savedPlaces.push(placeObj);
+      }
+      if (typeof deps.saveCloudState === "function") deps.saveCloudState(true);
+      return res.json({ ok: true, place: placeObj, places: st.savedPlaces });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.delete("/api/v1/places/:id", (req, res) => {
+    if (!checkAuth(req, res)) return;
+    const idStr = String(req.params?.id || "").trim();
+    const st = getCloudState();
+    if (!Array.isArray(st.savedPlaces)) st.savedPlaces = [];
+    st.savedPlaces = st.savedPlaces.filter((p) => String(p.id) !== idStr);
+    if (typeof deps.saveCloudState === "function") deps.saveCloudState(true);
+    return res.json({ ok: true, deletedId: idStr });
+  });
+
+  app.post("/api/v1/places/event", async (req, res) => {
+    if (!checkAuth(req, res)) return;
+    try {
+      const placeName = String(req.body?.placeName || "").trim();
+      const category = String(req.body?.category || "otro").trim().toLowerCase();
+      const eventType = String(req.body?.event || "enter").trim().toLowerCase();
+      const btOn = Boolean(req.body?.bluetoothAudioOn);
+      if (!placeName) return res.status(400).json({ ok: false, error: "Falta placeName." });
+
+      const st = getCloudState();
+      if (eventType === "enter") {
+        st.currentLocation = {
+          ...(st.currentLocation || {}),
+          placeName,
+          category,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+
+      // Buscar recordatorios por lugar ("al llegar a...")
+      const normP = placeName.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+      const allRems = Array.isArray(st.contextReminders) ? st.contextReminders : [];
+      const matchedRems =
+        eventType === "enter"
+          ? allRems.filter((r) => {
+              if (r.trigger !== "on_arrive_place") return false;
+              const rp = String(r.placeName || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+              return rp && (normP.includes(rp) || rp.includes(normP));
+            })
+          : [];
+      if (matchedRems.length > 0) {
+        const matchedIds = new Set(matchedRems.map((r) => r.id));
+        st.contextReminders = allRems.filter((r) => !matchedIds.has(r.id));
+      }
+      if (typeof deps.saveCloudState === "function") deps.saveCloudState();
+
+      let notifTitle = `📍 ${placeName}`;
+      let notifBody = "";
+      let speakText = "";
+      let actionPreset = "";
+
+      if (eventType === "enter" && category === "gym") {
+        notifTitle = "🏋️ Llegó al Gym, Señor Carlos";
+        notifBody = "¿Activo Modo No Molestar por 90 minutos?";
+        actionPreset = "gym_dnd";
+      } else if (eventType === "enter" && category === "university") {
+        const todayDay = typeof deps.getWeekdayNameColombia === "function" ? deps.getWeekdayNameColombia(0) : "";
+        const classes = typeof deps.getClassesForDay === "function" ? deps.getClassesForDay(todayDay) : [];
+        notifTitle = "🎓 Llegó a la Universidad";
+        if (classes.length > 0) {
+          const summary = classes
+            .slice(0, 3)
+            .map((c) => `${c.subject} a las ${c.startTime}${c.room ? ` en ${c.room}` : ""}`)
+            .join("; ");
+          notifBody = `Clases hoy: ${summary}.`;
+          if (btOn) speakText = `Llegó a la Universidad, Señor Carlos. Hoy tiene ${summary}.`;
+        } else {
+          notifBody = "Sin clases registradas para hoy en su horario.";
+        }
+      }
+
+      if (matchedRems.length > 0) {
+        const remTxt = matchedRems.map((r) => r.text).join("; ");
+        notifBody = notifBody ? `${notifBody} · Recordatorio: ${remTxt}` : `Recordatorio al llegar a ${placeName}: ${remTxt}`;
+        if (btOn) speakText = speakText ? `${speakText} Además, me pidió recordarle: ${remTxt}.` : `Llegó a ${placeName}, Señor Carlos. Me pidió recordarle: ${remTxt}.`;
+        if (!actionPreset) actionPreset = "place_reminder";
+      }
+
+      return res.json({ ok: true, notifTitle, notifBody, speakText, actionPreset });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // 11. Bandeja de avisos proactivos para LILA Mobile (Briefings, Correos, Alertas U)
+  app.get("/api/v1/mobile-alerts", (req, res) => {
+    if (!checkAuth(req, res)) return;
+    const st = getCloudState();
+    const list = Array.isArray(st.mobileAlerts) ? [...st.mobileAlerts] : [];
+    if (list.length > 0) {
+      st.mobileAlerts = [];
+      if (typeof deps.saveCloudState === "function") deps.saveCloudState();
+    }
+    return res.json({ ok: true, alerts: list });
   });
 
   app.post("/api/v1/app/release", (req, res) => {

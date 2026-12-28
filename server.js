@@ -2613,12 +2613,13 @@ const CLOUD_TOOLS_DECLARATIONS = [
   {
     name: "manage_context_reminders",
     description:
-      "Guarda, lista o borra recordatorios por contexto ('antes de dormir' o 'al despertar') para el Señor Carlos.",
+      "Guarda, lista o borra recordatorios por contexto ('antes de dormir', 'al despertar' o 'al llegar a un lugar' como Universidad, Pensión, Gym, Casa de mi mamá, Casa de mi abuela) para el Señor Carlos.",
     parameters: {
       type: "OBJECT",
       properties: {
         action: { type: "STRING", description: "'add', 'list' o 'delete'." },
-        trigger: { type: "STRING", description: "'before_sleep' (antes de dormir) o 'on_wake' (al despertar)." },
+        trigger: { type: "STRING", description: "'before_sleep' (antes de dormir), 'on_wake' (al despertar) o 'on_arrive_place' (al llegar a un lugar)." },
+        placeName: { type: "STRING", description: "Nombre del lugar si trigger='on_arrive_place' (ej. 'Universidad', 'Pensión', 'Casa de mi abuela')." },
         text: { type: "STRING", description: "Texto del recordatorio." },
       },
       required: ["action"],
@@ -2627,16 +2628,17 @@ const CLOUD_TOOLS_DECLARATIONS = [
   {
     name: "schedule_android_alarm",
     description:
-      "Programa una alarma real en el celular Android del Señor Carlos (a través de LILA Mobile) con respaldo anti-quedarse-dormido opcional.",
+      "Programa una alarma real en el celular Android del Señor Carlos (a través de LILA Mobile) con respaldo anti-quedarse-dormido opcional. Si pide 'en X minutos', usa inMinutes para precisión exacta.",
     parameters: {
       type: "OBJECT",
       properties: {
-        hour: { type: "INTEGER", description: "Hora en formato 24h (0 a 23)." },
-        minute: { type: "INTEGER", description: "Minuto (0 a 59)." },
+        hour: { type: "INTEGER", description: "Hora en formato 24h (0 a 23). Opcional si se usa inMinutes." },
+        minute: { type: "INTEGER", description: "Minuto (0 a 59). Opcional si se usa inMinutes." },
+        inMinutes: { type: "INTEGER", description: "Minutos desde ahora si el usuario dice 'en 3 minutos' o 'en 20 minutos'." },
         label: { type: "STRING", description: "Etiqueta corta (ej. 'Gym', 'Clase Estadística')." },
         backupEscalation: { type: "BOOLEAN", description: "true para activar respaldo anti-quedarse-dormido (+8 y +15 min)." },
       },
-      required: ["hour", "minute"],
+      required: [],
     },
   },
 ];
@@ -3856,7 +3858,13 @@ async function executeCloudToolCall(name, args, context = {}) {
     case "manage_context_reminders": {
       const rAct = String(args?.action || "list").trim().toLowerCase();
       const trigRaw = String(args?.trigger || "before_sleep").trim().toLowerCase();
-      const trigger = /despert|wake|ma[ñn]ana/.test(trigRaw) ? "on_wake" : "before_sleep";
+      const placeName = String(args?.placeName || "").trim().slice(0, 80);
+      const trigger =
+        placeName || /lugar|place|lleg|arrive/.test(trigRaw)
+          ? "on_arrive_place"
+          : /despert|wake|ma[ñn]ana/.test(trigRaw)
+          ? "on_wake"
+          : "before_sleep";
       const rText = String(args?.text || "").trim().slice(0, 300);
       if (!Array.isArray(cloudState.contextReminders)) cloudState.contextReminders = [];
       if (rAct === "add" || rAct === "save") {
@@ -3864,11 +3872,17 @@ async function executeCloudToolCall(name, args, context = {}) {
         cloudState.contextReminders.push({
           id: "ctx_" + Date.now().toString(36),
           trigger,
+          placeName: trigger === "on_arrive_place" ? placeName || "lugar indicado" : "",
           text: rText,
           createdAt: new Date().toISOString(),
         });
         saveCloudState(true);
-        const lbl = trigger === "on_wake" ? "al despertar" : "antes de dormir";
+        const lbl =
+          trigger === "on_arrive_place"
+            ? `al llegar a ${placeName || "ese lugar"}`
+            : trigger === "on_wake"
+            ? "al despertar"
+            : "antes de dormir";
         return `Recordatorio guardado para ${lbl}: "${rText}".`;
       }
       if (rAct === "delete" || rAct === "remove") {
@@ -3886,14 +3900,30 @@ async function executeCloudToolCall(name, args, context = {}) {
       return (
         "Recordatorios por contexto:\n" +
         cloudState.contextReminders
-          .map((r) => `- [${r.trigger === "on_wake" ? "Al despertar" : "Antes de dormir"}] ${r.text}`)
+          .map((r) => {
+            const tag =
+              r.trigger === "on_arrive_place"
+                ? `Al llegar a ${r.placeName || "lugar"}`
+                : r.trigger === "on_wake"
+                ? "Al despertar"
+                : "Antes de dormir";
+            return `- [${tag}] ${r.text}`;
+          })
           .join("\n")
       );
     }
     case "schedule_android_alarm": {
-      const hour = Math.max(0, Math.min(23, Number(args?.hour)));
-      const minute = Math.max(0, Math.min(59, Number(args?.minute || 0)));
-      if (Number.isNaN(hour)) return "Indique una hora válida (0 a 23).";
+      const inMins = Number(args?.inMinutes || 0);
+      let hour = Number(args?.hour);
+      let minute = Number(args?.minute || 0);
+      if (inMins > 0 && inMins <= 720) {
+        const targetCol = new Date(Date.now() - 5 * 60 * 60 * 1000 + Math.round(inMins) * 60 * 1000);
+        hour = targetCol.getUTCHours();
+        minute = targetCol.getUTCMinutes();
+      }
+      if (Number.isNaN(hour)) return "Indique una hora válida (0 a 23) o cuántos minutos desde ahora.";
+      hour = Math.max(0, Math.min(23, Math.floor(hour)));
+      minute = Math.max(0, Math.min(59, Math.floor(minute)));
       const label = String(args?.label || "Alarma LILA").trim().slice(0, 60);
       const backupEscalation = args?.backupEscalation !== false;
       if (!Array.isArray(cloudState.pendingAndroidAlarms)) cloudState.pendingAndroidAlarms = [];
@@ -4464,6 +4494,31 @@ async function downloadWhatsAppImageBase64(msg, innerMsg) {
   }
 }
 
+function pushMobileInboxAlert({ title, body, kind = "info", actionPreset = "", addToChat = true }) {
+  try {
+    if (!Array.isArray(cloudState.mobileAlerts)) cloudState.mobileAlerts = [];
+    const cleanTitle = String(title || "LILA").trim().slice(0, 90);
+    const cleanBody = String(body || "").trim().slice(0, 1200);
+    if (!cleanBody) return;
+    cloudState.mobileAlerts.push({
+      id: "mal_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
+      title: cleanTitle,
+      body: cleanBody.slice(0, 260),
+      kind,
+      actionPreset,
+      ts: new Date().toISOString(),
+    });
+    if (cloudState.mobileAlerts.length > 15) cloudState.mobileAlerts.shift();
+    if (addToChat) {
+      const mobileHist = chatHistoryByJid.get("mobile_app") || [];
+      mobileHist.push({ role: "assistant", text: cleanBody });
+      if (mobileHist.length > 30) mobileHist.splice(0, mobileHist.length - 30);
+      chatHistoryByJid.set("mobile_app", mobileHist);
+    }
+    saveCloudState();
+  } catch (_) {}
+}
+
 function getWeekdayNameColombia(offsetDays = 0) {
   const days = ["domingo", "lunes", "martes", "miercoles", "jueves", "viernes", "sabado"];
   const nowCol = new Date(Date.now() - 5 * 60 * 60 * 1000 + offsetDays * 86400000);
@@ -5027,12 +5082,19 @@ async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, on
 
   const unifiedMemoriesSnippet = formatUnifiedMemoriesForPrompt();
   const quickNotesArr = Array.isArray(cloudState.quickNotes) ? cloudState.quickNotes.slice(0, 12) : [];
+  const savedPlacesArr = Array.isArray(cloudState.savedPlaces) ? cloudState.savedPlaces : [];
+  const savedPlacesSnippet =
+    savedPlacesArr.length > 0
+      ? `\n15. LUGARES GUARDADOS DEL SEÑOR CARLOS (para recordatorios al llegar con \`manage_context_reminders\` trigger='on_arrive_place'): ${savedPlacesArr
+          .map((p) => `${p.name} (${p.category || "otro"})`)
+          .join(", ")}.`
+      : "";
   const quickNotesSnippet =
     quickNotesArr.length > 0
       ? `\n14. NOTAS RÁPIDAS ACTUALES DEL SEÑOR CARLOS (app LILA Mobile — léelas si pregunta qué anotó, y usa \`manage_quick_notes\` si pide agregar o borrar una nota):\n${quickNotesArr
           .map((n) => `- [${n.category || "General"}] ${n.text} (${n.createdAt || ""})`)
-          .join("\n")}`
-      : "";
+          .join("\n")}${savedPlacesSnippet}`
+      : savedPlacesSnippet;
 
   const systemPrompt =
     "Eres LILA, el asistente personal de inteligencia artificial creado y desarrollado exclusivamente por el Señor Carlos (estudiante de Ingeniería de Sistemas).\n" +
@@ -6051,6 +6113,7 @@ async function evaluateSchedules() {
             }
           }
           if (sentAny) {
+            pushMobileInboxAlert({ title: "☀️ Resumen Matutino LILA", body: briefingText, kind: "morning_briefing" });
             cloudState.lastMorningBriefingDate = todayStr;
             saveCloudState();
             console.log(`[LILA] ☀️ Informe Ejecutivo Matutino enviado (${todayStr}).`);
@@ -6077,6 +6140,7 @@ async function evaluateSchedules() {
           }
           if (notifyJidN) await safeSendMessage(notifyJidN, { text: nightlyText }).catch(() => {});
           if (hasTg) await sendTelegramMessage(cloudState.telegramChatId, nightlyText).catch(() => {});
+          pushMobileInboxAlert({ title: "🌙 Preparación de Mañana", body: nightlyText, kind: "nightly_prep" });
           cloudState.lastNightlyPrepDate = todayStr;
           saveCloudState();
           console.log(`[LILA] 🌙 Resumen Nocturno enviado (${todayStr}).`);
@@ -6641,6 +6705,10 @@ app.post("/sync", requireAuth, (req, res) => {
       agendaTasks: cloudState.agendaTasks.filter((t) => !t.completed),
       learnedContacts: cloudState.learnedContacts,
       busyMode: cloudState.busyMode,
+      currentLocation: cloudState.currentLocation || {},
+      quickNotes: Array.isArray(cloudState.quickNotes) ? cloudState.quickNotes.slice(0, 12) : [],
+      universitySchedule: Array.isArray(cloudState.universitySchedule) ? cloudState.universitySchedule : [],
+      savedPlaces: Array.isArray(cloudState.savedPlaces) ? cloudState.savedPlaces : [],
       pendingDeskCommands: commandsToDeliver,
     });
   } catch (e) {
@@ -7111,6 +7179,9 @@ registerMobileApiV1Routes(app, {
   getOwnerNotificationJid,
   safeSendMessage,
   sendTelegramMessage,
+  getClassesForDay,
+  getWeekdayNameColombia,
+  pushMobileInboxAlert,
   getSchedules: () => schedules,
   getChatHistoryMap: () => chatHistoryByJid,
   getDeskStatusInfo,
