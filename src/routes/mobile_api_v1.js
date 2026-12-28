@@ -616,6 +616,7 @@ function registerMobileApiV1Routes(app, deps) {
 
       // Auto-registro financiero instantáneo desde alertas de Nequi, Bancolombia, Daviplata o Nu
       const isBankNotif = /\b(nequi|bancolombia|daviplata|davivienda|nu\b|bbva|bancodebogota)\b/i.test(combined);
+      const isPhoneCall = Boolean(req.body?.isCall) || /\b(dialer|incallui|telecom|llamada entrante)\b/i.test(combined);
       if (isBankNotif) {
         const { parseColombianAmount } = require("../services/ai_helpers");
         const moneyMatch = `${title} ${text}`.match(/(?:\$|cop\s*)([\d.,]+(?:\s*(?:mil|k))?)/i);
@@ -634,11 +635,11 @@ function registerMobileApiV1Routes(app, deps) {
       // Reenviar en tiempo real a LILA Desk vía SSE (reemplaza a Pushbullet)
       if (typeof deps.pushNotificationToDeskSse === "function") {
         deps.pushNotificationToDeskSse({
-          app: appName,
+          app: isPhoneCall ? "Teléfono" : appName,
           packageName: pkg,
-          title,
+          title: isPhoneCall ? `📞 LLAMADA ENTRANTE: ${title}` : title,
           text,
-          priority: isBankNotif ? 7 : 6,
+          priority: isPhoneCall ? 10 : isBankNotif ? 7 : 6,
         });
       }
       return res.json({ ok: true, financeLogged });
@@ -652,8 +653,8 @@ function registerMobileApiV1Routes(app, deps) {
     if (!checkAuth(req, res)) return;
     const st = getCloudState() || {};
     const latest = st.latestApk || {};
-    const version = String(process.env.LILA_APK_VERSION || latest.version || "1.6.1").trim();
-    const build = Number(process.env.LILA_APK_BUILD || latest.build || 8);
+    const version = String(process.env.LILA_APK_VERSION || latest.version || "1.7.0").trim();
+    const build = Number(process.env.LILA_APK_BUILD || latest.build || 9);
     const downloadUrl = String(
       process.env.LILA_APK_URL ||
         latest.downloadUrl ||

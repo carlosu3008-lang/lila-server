@@ -2641,6 +2641,45 @@ const CLOUD_TOOLS_DECLARATIONS = [
       required: [],
     },
   },
+  {
+    name: "whatsapp_chat_action",
+    description:
+      "Reacciona con un emoji al último mensaje de un chat de WhatsApp o marca el chat como leído.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        action: { type: "STRING", description: "'react' (reaccionar con emoji) o 'mark_read' (marcar como leído)." },
+        target: { type: "STRING", description: "Nombre del contacto o grupo (ej. 'Paula', 'Cuarto Gamer')." },
+        emoji: { type: "STRING", description: "Emoji para reaccionar si action='react' (ej. '👍', '❤️', '😂')." },
+      },
+      required: ["action", "target"],
+    },
+  },
+  {
+    name: "get_deleted_messages",
+    description:
+      "Consulta los mensajes recientes que alguien envió y borró ('Eliminaste este mensaje') en WhatsApp.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        senderFilter: { type: "STRING", description: "Nombre opcional del contacto o grupo." },
+      },
+      required: [],
+    },
+  },
+  {
+    name: "send_laptop_screenshot_whatsapp",
+    description:
+      "Toma una captura de pantalla del portátil Windows (LILA Desk) y la envía como imagen real a un contacto o grupo de WhatsApp.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        target: { type: "STRING", description: "Nombre del contacto o grupo destinatario (ej. 'Paula', 'Cuarto Gamer')." },
+        caption: { type: "STRING", description: "Texto opcional que acompaña la captura." },
+      },
+      required: ["target"],
+    },
+  },
 ];
 
 function getMemoryAndUptimeSummary() {
@@ -3941,6 +3980,61 @@ async function executeCloudToolCall(name, args, context = {}) {
       const hh = String(hour).padStart(2, "0");
       const mm = String(minute).padStart(2, "0");
       return `Alarma programada para las ${hh}:${mm} (${label})${backupEscalation ? " con respaldo anti-quedarse-dormido (+8 y +15 min)" : ""}. LILA Mobile la activará en el Reloj de su celular al sincronizar.`;
+    }
+    case "whatsapp_chat_action": {
+      const wAct = String(args?.action || "react").trim().toLowerCase();
+      const targetName = String(args?.target || "").trim();
+      const emoji = String(args?.emoji || "👍").trim();
+      if (!targetName) return "Indique el contacto o grupo de WhatsApp.";
+      const jid = resolveContactJid(targetName);
+      if (!jid) return `No encontré el contacto o grupo '${targetName}'.`;
+      const lastKey = lastInboundKeyByJid.get(jid);
+      if (!lastKey) return `No tengo un mensaje reciente en caché de '${targetName}' para aplicar esa acción.`;
+      if (wAct === "mark_read" || wAct === "read") {
+        if (sock && typeof sock.readMessages === "function") {
+          await sock.readMessages([lastKey]);
+          return `Chat de '${targetName}' marcado como leído, Señor Carlos.`;
+        }
+        return "WhatsApp no está conectado para marcar como leído.";
+      }
+      await safeSendMessage(jid, { react: { text: emoji, key: lastKey } });
+      return `Reacción ${emoji} enviada al último mensaje de '${targetName}'.`;
+    }
+    case "get_deleted_messages": {
+      const filt = String(args?.senderFilter || "").trim().toLowerCase();
+      const list = Array.isArray(cloudState.deletedMessages) ? cloudState.deletedMessages : [];
+      const hits = filt
+        ? list.filter(
+            (d) =>
+              String(d.author || "").toLowerCase().includes(filt) ||
+              String(d.chatName || "").toLowerCase().includes(filt)
+          )
+        : list;
+      if (hits.length === 0) return "No tengo registros recientes de mensajes borrados que coincidan, Señor Carlos.";
+      return (
+        "Mensajes borrados recientes capturados en memoria:\n" +
+        hits
+          .slice(-8)
+          .map((d) => `- [${d.time}] ${d.chatName || d.author} (${d.author}): "${d.text}"`)
+          .join("\n")
+      );
+    }
+    case "send_laptop_screenshot_whatsapp": {
+      const targetName = String(args?.target || "").trim();
+      const caption = String(args?.caption || "Captura enviada desde el portátil del Señor Carlos.").trim();
+      if (!targetName) return "Indique a qué contacto o grupo desea enviar la captura.";
+      const targetJid = resolveContactJid(targetName);
+      if (!targetJid) return `No encontré el contacto o grupo '${targetName}'.`;
+      const deskSt = getDeskStatusInfo();
+      if (!deskSt.online) return `Su portátil aparece ${deskSt.label}; no puedo tomar la captura ahora.`;
+      const deskRes = await dispatchDeskCommandAndWait("toma una captura de pantalla", {
+        source: "mobile_app",
+        timeoutMs: 18000,
+      });
+      const rawB64 = String(deskRes?.imageBase64 || "").replace(/^data:[^;]+;base64,/, "").trim();
+      if (!rawB64) return `No se pudo obtener la imagen de la captura del portátil (${deskRes?.result || "sin imagen"}).`;
+      await safeSendMessage(targetJid, { image: Buffer.from(rawB64, "base64"), caption });
+      return `Captura de su portátil enviada a '${targetName}' por WhatsApp, Señor Carlos.`;
     }
     default:
       return `Herramienta ${name} no reconocida.`;
@@ -5645,6 +5739,110 @@ async function startWhatsApp() {
       }
     });
 
+const recentInboundMsgById = new Map();
+const lastInboundKeyByJid = new Map();
+const recentWaCallsByCaller = new Map();
+
+async function analyzeUniversityPdfBuffer({ pdfBuffer, fileName, groupName, senderName }) {
+  try {
+    if (!GEMINI_API_KEY || !pdfBuffer || pdfBuffer.length === 0 || pdfBuffer.length > 4 * 1024 * 1024) return;
+    const { dateStr: todayStr } = getColombiaNowParts();
+    const b64 = pdfBuffer.toString("base64");
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+    const prompt =
+      `Eres LILA analizando un PDF académico enviado al grupo universitario "${groupName}" por ${senderName}. Hoy es ${todayStr}.\n` +
+      `Resume en máximo 3 viñetas cortas de qué trata este documento y si menciona fechas de entrega, talleres o parciales.\n` +
+      `Si hay una fecha clara de entrega/examen, añade al final una línea exacta: FECHA_AGENDA: YYYY-MM-DD | Título corto`;
+    const res = await fetchWithTimeout(
+      url,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ inlineData: { mimeType: "application/pdf", data: b64 } }, { text: prompt }] }],
+          generationConfig: { temperature: 0.1, maxOutputTokens: 400 },
+        }),
+      },
+      25000
+    );
+    if (!res.ok) return;
+    const data = await res.json();
+    const text = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join(" ").trim();
+    if (!text) return;
+
+    const mAgenda = text.match(/FECHA_AGENDA:\s*(\d{4}-\d{2}-\d{2})\s*\|\s*(.+)/i);
+    if (mAgenda) {
+      createAgendaEventWithReminders({
+        title: `${groupName}: ${mAgenda[2].trim()}`.slice(0, 110),
+        dueDate: mAgenda[1],
+        notes: `Extraído del PDF "${fileName}" (${senderName})`,
+      });
+    }
+    const cleanSummary = text.replace(/FECHA_AGENDA:.*/gi, "").trim();
+    const alertMsg = `📄 *PDF Académico (${groupName} · ${fileName}):*\n${cleanSummary}`;
+    pushMobileInboxAlert({ title: `📄 PDF en ${groupName}`, body: alertMsg, kind: "university_pdf" });
+    const jidOut = getOwnerNotificationJid();
+    if (jidOut && !cloudState.busyMode?.active && !isQuietHoursNow()) {
+      await safeSendMessage(jidOut, { text: alertMsg }).catch(() => {});
+    }
+  } catch (_) {}
+}
+
+  // Listener de llamadas y videollamadas de WhatsApp en tiempo real (Baileys)
+  sock.ev.on("call", async (calls) => {
+    try {
+      for (const c of calls || []) {
+        if (!c || c.status !== "offer") continue;
+        const fromJid = String(c.from || "").trim();
+        if (!fromJid) continue;
+        const callerName =
+          Object.entries(cloudState.learnedContacts || {}).find(([, v]) => v === fromJid)?.[0] ||
+          fromJid.split("@")[0];
+        const callKind = c.isVideo ? "videollamada" : "llamada";
+        ensureBusyModeFresh();
+
+        const nowMs = Date.now();
+        const prevCalls = (recentWaCallsByCaller.get(fromJid) || []).filter((ts) => nowMs - ts < 3 * 60 * 1000);
+        prevCalls.push(nowMs);
+        recentWaCallsByCaller.set(fromJid, prevCalls);
+        const isRepeatedEmergency = prevCalls.length >= 2;
+
+        if (!cloudState.busyMode?.active || isRepeatedEmergency) {
+          const prio = 10;
+          const prefix = isRepeatedEmergency ? "🚨 URGENTE (2da llamada seguida): " : "📞 ";
+          pushNotificationToDeskSse({
+            app: "WhatsApp",
+            title: `${prefix}Llamada entrante de ${callerName}`,
+            text: `Le está haciendo una ${callKind} por WhatsApp.`,
+            priority: prio,
+          });
+          if (isRepeatedEmergency) {
+            pushMobileInboxAlert({
+              title: `🚨 Llamada insistente de ${callerName}`,
+              body: `${callerName} le llamó ${prevCalls.length} veces seguidas por WhatsApp.`,
+              kind: "urgent_call",
+            });
+          }
+        } else {
+          // Modo No Molestar activo: NO colgar en la cara; registrar + aviso cortés por chat
+          if (!Array.isArray(cloudState.busyMode.inbox)) cloudState.busyMode.inbox = [];
+          cloudState.busyMode.inbox.push({
+            from: callerName,
+            text: `📞 Intentó hacer una ${callKind} de WhatsApp.`,
+            vip: false,
+            at: new Date().toISOString(),
+          });
+          cloudState.busyMode.handledCount = (cloudState.busyMode.handledCount || 0) + 1;
+          saveCloudState();
+          const reasonTxt = cloudState.busyMode.reason || "ocupado";
+          await safeSendMessage(fromJid, {
+            text: `Hola, soy LILA. El Señor Carlos está ${reasonTxt} en este momento y no puede contestar la ${callKind}; apenas se desocupe le devuelve el contacto.`,
+          }).catch(() => {});
+        }
+      }
+    } catch (_) {}
+  });
+
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
     try {
       for (const msg of messages) {
@@ -5717,6 +5915,48 @@ async function startWhatsApp() {
             innerMsg.documentWithCaptionMessage?.message;
           if (!next) break;
           innerMsg = next;
+        }
+
+        // #3 Anti-borrado personal (capturar protocolo REVOKE cuando alguien borra un mensaje)
+        if (innerMsg?.protocolMessage?.type === 0 && innerMsg.protocolMessage.key?.id) {
+          const revokedId = innerMsg.protocolMessage.key.id;
+          const orig = recentInboundMsgById.get(revokedId);
+          if (orig && orig.text) {
+            if (!Array.isArray(cloudState.deletedMessages)) cloudState.deletedMessages = [];
+            cloudState.deletedMessages.push(orig);
+            if (cloudState.deletedMessages.length > 20) cloudState.deletedMessages.shift();
+            saveCloudState();
+            console.log(`[LILA Anti-Delete] 🕵️ Capturado mensaje borrado de ${orig.author}: "${orig.text.slice(0, 80)}"`);
+          }
+          continue;
+        }
+
+        // #5 PDFs en grupos universitarios registrados (descarga en memoria + lectura nativa con Gemini 2.5 Flash)
+        if (isGroup && !msg.key.fromMe && msgAgeSeconds <= 120 && innerMsg?.documentMessage) {
+          const docMsg = innerMsg.documentMessage;
+          const docMime = String(docMsg.mimetype || "").toLowerCase();
+          if (docMime.includes("pdf") && Number(docMsg.fileLength || 0) <= 4 * 1024 * 1024) {
+            const uGroups = Array.isArray(cloudState.universityGroups) ? cloudState.universityGroups : [];
+            const gLabel =
+              Object.entries(cloudState.learnedContacts || {}).find(([, v]) => v === remoteJid)?.[0] || "";
+            const isUniG = uGroups.some(
+              (g) =>
+                (g.jid && g.jid === remoteJid) ||
+                (g.name && gLabel && gLabel.toLowerCase().includes(String(g.name).toLowerCase()))
+            );
+            if (isUniG) {
+              downloadMediaMessage(msg, "buffer", {}, { logger: silentLogger })
+                .then((buf) =>
+                  analyzeUniversityPdfBuffer({
+                    pdfBuffer: buf,
+                    fileName: docMsg.fileName || "documento.pdf",
+                    groupName: gLabel || "Grupo U",
+                    senderName: msg.pushName || "Profesor/Compañero",
+                  })
+                )
+                .catch(() => {});
+            }
+          }
         }
         let text =
           innerMsg?.conversation ||
@@ -5852,6 +6092,40 @@ async function startWhatsApp() {
 
         // Guardar en memoria y en chat_logs de MongoDB (solo textos relevantes; con TTL automático de 7 días para no llenar MongoDB/Render)
         if (!msg.key.fromMe && msgAgeSeconds <= 120) {
+          lastInboundKeyByJid.set(remoteJid, msg.key);
+          if (lastInboundKeyByJid.size > 120) {
+            const firstK = lastInboundKeyByJid.keys().next().value;
+            if (firstK) lastInboundKeyByJid.delete(firstK);
+          }
+          const chatLabel = isGroup
+            ? Object.entries(cloudState.learnedContacts || {}).find(([, v]) => v === remoteJid)?.[0] || "Grupo WhatsApp"
+            : pushName;
+          if (msgId && cleanText) {
+            recentInboundMsgById.set(msgId, {
+              jid: remoteJid,
+              chatName: chatLabel,
+              author: pushName,
+              text: isVoiceNoteCommand ? `🎙️ ${cleanText}` : cleanText,
+              time: nowCol,
+            });
+            if (recentInboundMsgById.size > 150) {
+              const firstId = recentInboundMsgById.keys().next().value;
+              if (firstId) recentInboundMsgById.delete(firstId);
+            }
+          }
+          // Empujar notificación limpia de WhatsApp directo desde Baileys a LILA Desk SSE (sin 'com.whatsapp' ni duplicados)
+          if (!isOfficialLilaGroup && !isCommandForLila && msgAgeSeconds <= 90) {
+            const deskTitle = isGroup ? `${chatLabel} (${pushName})` : pushName;
+            const deskText = isVoiceNoteCommand ? `🎤 Nota de voz: ${cleanText}` : cleanText;
+            if (deskText) {
+              pushNotificationToDeskSse({
+                app: "WhatsApp",
+                title: deskTitle,
+                text: deskText.slice(0, 320),
+                priority: 6,
+              });
+            }
+          }
           const isTinyGroupNoise = isGroup && cleanText.length <= 2 && !isVoiceNoteCommand;
           if (!isTinyGroupNoise) {
             const logEntry = {
