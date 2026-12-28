@@ -2556,6 +2556,29 @@ const CLOUD_TOOLS_DECLARATIONS = [
       required: ["action"],
     },
   },
+  {
+    name: "manage_quick_notes",
+    description:
+      "Crea, lista o elimina notas rápidas 24/7 del Señor Carlos (visibles en su app LILA Mobile). Úsala cuando diga 'anota en notas rápidas...', 'qué notas tengo...', 'borra la nota de...'.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        action: {
+          type: "STRING",
+          description: "'add' (guardar nueva nota rápida), 'list' (listar notas), 'delete' (borrar nota que coincida con text).",
+        },
+        text: {
+          type: "STRING",
+          description: "Texto de la nota a guardar o palabra clave de la nota a borrar.",
+        },
+        category: {
+          type: "STRING",
+          description: "Categoría opcional (ej. 'Universidad', 'Personal', 'General').",
+        },
+      },
+      required: ["action"],
+    },
+  },
 ];
 
 function getMemoryAndUptimeSummary() {
@@ -3619,6 +3642,45 @@ async function executeCloudToolCall(name, args, context = {}) {
       }
       return "Recuerdos guardados en su Cerebro Único:\n" + entries.slice(0, 15).map(([k, v]) => `- ${k}: ${v.value}`).join("\n");
     }
+    case "manage_quick_notes": {
+      const nAct = String(args?.action || "list").trim().toLowerCase();
+      const nText = String(args?.text || "").trim().slice(0, 500);
+      const nCat = String(args?.category || "General").trim().slice(0, 40) || "General";
+      if (!Array.isArray(cloudState.quickNotes)) cloudState.quickNotes = [];
+      if (nAct === "add" || nAct === "create" || nAct === "save") {
+        if (!nText) return "Indique el texto de la nota rápida que desea guardar, Señor Carlos.";
+        const { dateStr, timeStr } = getColombiaNowParts();
+        const note = {
+          id: "note_" + Date.now().toString(36),
+          text: nText,
+          category: nCat,
+          createdAt: `${dateStr} ${timeStr}`,
+        };
+        cloudState.quickNotes.unshift(note);
+        if (cloudState.quickNotes.length > 50) cloudState.quickNotes.length = 50;
+        saveCloudState(true);
+        return `Nota rápida guardada en su app LILA: "${nText}".`;
+      }
+      if (nAct === "delete" || nAct === "remove") {
+        if (!nText) return "Indique qué nota rápida desea borrar.";
+        const low = nText.toLowerCase();
+        const before = cloudState.quickNotes.length;
+        cloudState.quickNotes = cloudState.quickNotes.filter(
+          (n) => !String(n.text || "").toLowerCase().includes(low) && String(n.id || "") !== nText
+        );
+        const removed = before - cloudState.quickNotes.length;
+        if (removed > 0) {
+          saveCloudState(true);
+          return `Eliminada(s) ${removed} nota(s) rápida(s) relacionada(s) con '${nText}'.`;
+        }
+        return `No encontré ninguna nota rápida que coincida con '${nText}'.`;
+      }
+      if (cloudState.quickNotes.length === 0) return "No tiene notas rápidas guardadas en este momento.";
+      return (
+        "Notas rápidas actuales del Señor Carlos:\n" +
+        cloudState.quickNotes.slice(0, 15).map((n) => `- [${n.category || "General"}] ${n.text} (${n.createdAt || ""})`).join("\n")
+      );
+    }
     default:
       return `Herramienta ${name} no reconocida.`;
   }
@@ -4538,6 +4600,13 @@ async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, on
       : "";
 
   const unifiedMemoriesSnippet = formatUnifiedMemoriesForPrompt();
+  const quickNotesArr = Array.isArray(cloudState.quickNotes) ? cloudState.quickNotes.slice(0, 12) : [];
+  const quickNotesSnippet =
+    quickNotesArr.length > 0
+      ? `\n14. NOTAS RÁPIDAS ACTUALES DEL SEÑOR CARLOS (app LILA Mobile — léelas si pregunta qué anotó, y usa \`manage_quick_notes\` si pide agregar o borrar una nota):\n${quickNotesArr
+          .map((n) => `- [${n.category || "General"}] ${n.text} (${n.createdAt || ""})`)
+          .join("\n")}`
+      : "";
 
   const systemPrompt =
     "Eres LILA, el asistente personal de inteligencia artificial creado y desarrollado exclusivamente por el Señor Carlos (estudiante de Ingeniería de Sistemas).\n" +
@@ -4555,7 +4624,7 @@ async function askLilaCloudAI(userPrompt, jid = "default", allowTools = true, on
     "9. BÚSQUEDA WEB INTELIGENTE, BRIEFING MATUTINO Y CONTROL REMOTO DEL PORTÁTIL: Posees `search_web_live` ÚNICAMENTE para información en tiempo real, noticias recientes, clima, resultados deportivos recientes o precios actuales. PROHIBIDO llamar a `search_web_live` para conocimiento general estable (duración o datos de películas anteriores, historia, definiciones, ciencia básica, matemáticas): responde eso directamente de memoria en 1-2 frases. Cuando sí recibas resultados web o de Wikipedia, sintetiza solo el dato exacto pedido; jamás pegues resúmenes crudos. También tienes `get_daily_briefing` y `execute_on_laptop` para su portátil Windows (LILA Desk). ESTADO REAL VERIFICADO DEL PORTÁTIL (LILA DESK) AHORA MISMO: " +
     getDeskStatusInfo().label +
     ". Si el Señor Carlos pregunta si el portátil está encendido o conectado, responde DIRECTAMENTE con este estado real sin mandar comandos innecesarios. Si está DESCONECTADO, jamás digas que apagaste o ejecutaste algo en el portátil.\n" +
-    `11. FECHA Y HORA ACTUAL: Hoy es ${readable} (${dateStr}), hora actual en Colombia: ${timeStr}. Próximos 14 días exactos: ${buildNext14DaysCalendar(dateStr)}. ${locStr}${routinesInfo}${chatContextHint}${lastMailInfo}${recentChatSnippet}${unifiedMemoriesSnippet}`;
+    `11. FECHA Y HORA ACTUAL: Hoy es ${readable} (${dateStr}), hora actual en Colombia: ${timeStr}. Próximos 14 días exactos: ${buildNext14DaysCalendar(dateStr)}. ${locStr}${routinesInfo}${chatContextHint}${lastMailInfo}${recentChatSnippet}${unifiedMemoriesSnippet}${quickNotesSnippet}`;
 
   const history = chatHistoryByJid.get(jid) || [];
   const userParts = [];
