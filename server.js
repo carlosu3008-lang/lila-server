@@ -5742,6 +5742,26 @@ async function startWhatsApp() {
 const recentInboundMsgById = new Map();
 const lastInboundKeyByJid = new Map();
 const recentWaCallsByCaller = new Map();
+const activeChatDeskSilenceUntil = new Map();
+
+function resolveFriendlyContactLabel(jid, fallbackName = "") {
+  const cleanJid = String(jid || "").trim();
+  const digits = cleanJid.split("@")[0].replace(/\D/g, "");
+  const contacts = cloudState.learnedContacts || {};
+  let best = "";
+  for (const [alias, val] of Object.entries(contacts)) {
+    const vStr = String(val || "").trim();
+    if (!vStr) continue;
+    const vDigits = vStr.split("@")[0].replace(/\D/g, "");
+    if (vStr === cleanJid || (digits.length >= 9 && vDigits === digits)) {
+      if (!best || alias.length > best.length) best = alias;
+    }
+  }
+  if (best) {
+    return best.charAt(0).toUpperCase() + best.slice(1);
+  }
+  return String(fallbackName || cleanJid.split("@")[0] || "Contacto").trim();
+}
 
 async function analyzeUniversityPdfBuffer({ pdfBuffer, fileName, groupName, senderName }) {
   try {
@@ -5795,9 +5815,7 @@ async function analyzeUniversityPdfBuffer({ pdfBuffer, fileName, groupName, send
         if (!c || c.status !== "offer") continue;
         const fromJid = String(c.from || "").trim();
         if (!fromJid) continue;
-        const callerName =
-          Object.entries(cloudState.learnedContacts || {}).find(([, v]) => v === fromJid)?.[0] ||
-          fromJid.split("@")[0];
+        const callerName = resolveFriendlyContactLabel(fromJid, fromJid.split("@")[0]);
         const callKind = c.isVideo ? "videollamada" : "llamada";
         ensureBusyModeFresh();
 
@@ -6048,6 +6066,12 @@ async function analyzeUniversityPdfBuffer({ pdfBuffer, fileName, groupName, send
 
         const isCommandForLila = /^lila(?:[,:\s]+([\s\S]*))?$/i.test(cleanText);
 
+        // Si el Señor Carlos escribe manualmente en cualquier chat (privado o grupo) desde el cel o PC,
+        // silenciar las notificaciones SSE de ESE chat hacia Desk durante 2 minutos (cero spam en charla activa)
+        if (msg.key.fromMe && type === "notify" && msgAgeSeconds >= 0 && msgAgeSeconds <= 30 && !isCommandForLila) {
+          activeChatDeskSilenceUntil.set(remoteJid, Date.now() + 2 * 60 * 1000);
+        }
+
         // Si el Señor Carlos escribe MANUALMENTE un mensaje nuevo en vivo en un chat privado (DESPUÉS de activar el Modo No Molestar y no es comando para LILA),
         // activamos la Pausa Automática de 20 min del Modo No Molestar en ese chat
         const isFreshLiveManualMsg =
@@ -6097,14 +6121,15 @@ async function analyzeUniversityPdfBuffer({ pdfBuffer, fileName, groupName, send
             const firstK = lastInboundKeyByJid.keys().next().value;
             if (firstK) lastInboundKeyByJid.delete(firstK);
           }
+          const friendlySender = resolveFriendlyContactLabel(isGroup ? participantJid : remoteJid, pushName);
           const chatLabel = isGroup
             ? Object.entries(cloudState.learnedContacts || {}).find(([, v]) => v === remoteJid)?.[0] || "Grupo WhatsApp"
-            : pushName;
+            : friendlySender;
           if (msgId && cleanText) {
             recentInboundMsgById.set(msgId, {
               jid: remoteJid,
               chatName: chatLabel,
-              author: pushName,
+              author: friendlySender,
               text: isVoiceNoteCommand ? `🎙️ ${cleanText}` : cleanText,
               time: nowCol,
             });
@@ -6113,14 +6138,21 @@ async function analyzeUniversityPdfBuffer({ pdfBuffer, fileName, groupName, send
               if (firstId) recentInboundMsgById.delete(firstId);
             }
           }
-          // Empujar notificación limpia de WhatsApp directo desde Baileys a LILA Desk SSE (sin 'com.whatsapp' ni duplicados)
-          if (!isOfficialLilaGroup && !isCommandForLila && msgAgeSeconds <= 90) {
-            const deskTitle = isGroup ? `${chatLabel} (${pushName})` : pushName;
-            const deskText = isVoiceNoteCommand ? `🎤 Nota de voz: ${cleanText}` : cleanText;
+          // Empujar notificación limpia de WhatsApp directo desde Baileys a LILA Desk SSE (respetando silencio de 2 min en charla activa)
+          const silencedUntil = activeChatDeskSilenceUntil.get(remoteJid) || 0;
+          if (!isOfficialLilaGroup && !isCommandForLila && msgAgeSeconds <= 90 && Date.now() >= silencedUntil) {
+            const deskText = isVoiceNoteCommand
+              ? `🎤 Nota de voz: ${cleanText}`
+              : isGroup
+              ? `${friendlySender}: ${cleanText}`
+              : cleanText;
             if (deskText) {
               pushNotificationToDeskSse({
                 app: "WhatsApp",
-                title: deskTitle,
+                title: chatLabel,
+                sender: friendlySender,
+                jid: remoteJid,
+                isGroup: Boolean(isGroup),
                 text: deskText.slice(0, 320),
                 priority: 6,
               });
@@ -6993,6 +7025,25 @@ app.post("/sync", requireAuth, (req, res) => {
     });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.post("/api/send-whatsapp-image", requireAuth, async (req, res) => {
+  try {
+    const target = String(req.body?.target || "").trim();
+    const caption = String(req.body?.caption || "").trim();
+    const rawB64 = String(req.body?.imageBase64 || "").replace(/^data:[^;]+;base64,/, "").trim();
+    if (!target || !rawB64) {
+      return res.status(400).json({ ok: false, error: "Falta destinatario o imagen." });
+    }
+    const targetJid = resolveContactJid(target);
+    if (!targetJid) {
+      return res.status(404).json({ ok: false, error: `No encontré el contacto o grupo '${target}'.` });
+    }
+    await safeSendMessage(targetJid, { image: Buffer.from(rawB64, "base64"), caption });
+    return res.json({ ok: true, target, message: `Imagen enviada a ${target} por WhatsApp.` });
+  } catch (e) {
+    return res.status(500).json({ ok: false, error: e.message });
   }
 });
 
